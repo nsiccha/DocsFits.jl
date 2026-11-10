@@ -170,6 +170,37 @@ end
         end
     end
 
+    @testset "a consumer's docs build: fetch by key, render, never sample" begin
+        release = serve(dirname(packed.path))
+        make = joinpath(@__DIR__, "docsbuild", "make.jl")
+        docs(seed, cache, build) = pipeline(ignorestatus(
+            `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $make $(release.url) $cache $seed $build`);
+            stdout=joinpath(work, "docs-$seed.log"), stderr=joinpath(work, "docs-$seed.log"))
+        try
+            cache = joinpath(work, "docs-cache")
+            build = joinpath(work, "docs-build")
+            process = run(docs(fit.seed, cache, build))
+            log = read(joinpath(work, "docs-$(fit.seed).log"), String)
+            @test process.exitcode == 0
+            @test occursin("SAMPLER_CALLS=0", log)
+            html = read(joinpath(build, "index.html"), String)
+            @test occursin("theta[1]", html) && occursin("95 % interval", html)
+            @test occursin("language-vega-lite", html)
+            @test occursin(fit.key, html) && occursin("toy normal draws (version 1)", html)
+            @test isdir(cache)   # the summary landed in the docs side's own, initially empty, cache
+
+            # A fit the release does not hold fails the build and names the local command.
+            process = run(docs(42, joinpath(work, "docs-cache-absent"), joinpath(work, "docs-build-absent")))
+            log = read(joinpath(work, "docs-42.log"), String)
+            @test process.exitcode != 0
+            @test occursin("MissingFitError", log)
+            @test occursin("julia --project=test test/toy_fit.jl", log)
+            @test !occursin("SAMPLER_CALLS", log)
+        finally
+            close(release.server)
+        end
+    end
+
     @testset "pages" begin
         quantities = string(quantity_table(fit, :quantities))
         @test occursin("95 % interval", quantities) && occursin("R-hat", quantities)
