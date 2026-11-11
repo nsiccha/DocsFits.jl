@@ -1,0 +1,65 @@
+name: Docs
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - main
+      - dev
+    tags: '*'
+  pull_request:
+
+permissions:
+  contents: write       # deploydocs pushes to gh-pages
+  pages: write          # GitHub Pages deploy
+  id-token: write       # Pages OIDC
+  statuses: write       # commit status updates
+  actions: write        # let julia-actions/cache evict its own caches
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure git for private repos
+        run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.10'   # the minor version the docs fits ran on: the key depends on it (DynamicObjects snag canonical-hash-d-dfe422b5)
+      - uses: julia-actions/cache@v2
+      # The unregistered dependencies, cloned outside the checkout and developed in
+      # one batch with the package (ci skill §5); every [sources] table in these
+      # throwaway copies is stripped first (ci skill §5.1).
+      - name: Install dependencies
+        shell: bash
+        run: |
+          deps="$RUNNER_TEMP/ci-deps"
+          mkdir -p "$deps"
+          git clone -q https://github.com/nsiccha/Treebars.jl "$deps/Treebars.jl"
+          git clone -q -b dev https://github.com/nsiccha/HTMX.jl "$deps/HTMX.jl"
+          git clone -q -b devibe https://github.com/nsiccha/HTMXObjects.jl "$deps/HTMXObjects.jl"
+          git clone -q -b pre-inference https://github.com/nsiccha/DynamicObjects.jl "$deps/DynamicObjects.jl"
+          git clone -q -b dev https://github.com/nsiccha/AlgebraOfVega.jl "$deps/AlgebraOfVega.jl"
+          julia --project=docs -e '
+            import TOML
+            deps = joinpath(ENV["RUNNER_TEMP"], "ci-deps")
+            clones = [joinpath(deps, name) for name in ("Treebars.jl", "HTMX.jl", "HTMXObjects.jl", "DynamicObjects.jl", "AlgebraOfVega.jl")]
+            for dir in [pwd(), joinpath(pwd(), "docs"), clones...]
+              project = joinpath(dir, "Project.toml")
+              spec = TOML.parsefile(project)
+              haskey(spec, "sources") || continue
+              delete!(spec, "sources")
+              open(io -> TOML.print(io, spec), project, "w")
+            end
+            using Pkg
+            Pkg.develop([PackageSpec(path=pwd()); [PackageSpec(path=clone) for clone in clones]])
+            Pkg.instantiate()'
+      - name: Build and deploy
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: julia --project=docs docs/make.jl

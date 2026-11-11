@@ -19,7 +19,6 @@ AlgebraOfVega = "a2420894-485a-4f42-a4fc-c4323ec6fb2b"
 DocsFitsAlgebraOfVegaExt = "AlgebraOfVega"
 
 [sources]
-AlgebraOfVega = {url = "https://github.com/nsiccha/AlgebraOfVega.jl", rev = "dev"}
 DynamicObjects = {url = "https://github.com/nsiccha/DynamicObjects.jl", rev = "pre-inference"}
 
 [compat]

@@ -314,7 +314,10 @@ end
 function Base.showerror(io::IO, err::MissingFitError)
     print(io, "MissingFitError: the docs fit `", err.label, "` (key ", err.key, ") is not in the release: ",
           err.url, " answered 404. A docs build never samples. Run the fit locally:\n\n    ",
-          err.command, "\n\nthen upload its summary (`DocsFits.publish`) and build again.")
+          err.command, "\n\nthen upload its summary (`DocsFits.publish`) and build again. ",
+          "The key also depends on the Julia minor version (DynamicObjects' `canonical_hash`; ",
+          "DynamicObjects snag `canonical-hash-d-dfe422b5`): this build runs Julia ",
+          VERSION.major, ".", VERSION.minor, ", and a fit run on another minor version is published under another key.")
 end
 
 """
