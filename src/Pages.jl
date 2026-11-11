@@ -69,7 +69,7 @@ function quantity_table(table; select=row -> true, sigdigits::Integer=4)
     isempty(kept) && throw(ArgumentError("no rows selected"))
     cells = [["quantity", "unit", "", "median", "95 % interval", "R-hat", "bulk ESS", "tail ESS"]]
     for row in kept
-        interval = string("[", cell_text(row.q025; sigdigits), ", ", cell_text(row.q975; sigdigits), "]")
+        interval = string("[", cell_text(row.q025; sigdigits), ",\u00a0", cell_text(row.q975; sigdigits), "]")   # one line: a no-break space
         push!(cells, [cell_text(row.quantity; sigdigits), cell_text(row.unit; sigdigits),
                       cell_text(row.description; sigdigits), cell_text(row.median; sigdigits), interval,
                       cell_text(row.rhat; sigdigits=4), ess_text(row.ess_bulk), ess_text(row.ess_tail)])

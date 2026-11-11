@@ -31,7 +31,7 @@ fit = Main.EXAMPLE_FIT
 bands = data(Main.DocsFits.fit_table(fit, :predictive)) * mapping(:x => "x", :q50 => "y") *
         lineribbon(bands=[:q025 => :q975, :q25 => :q75])
 observed = data((; x=fit.data.x, y=fit.data.y)) * mapping(:x => "x", :y => "y") * visual(Scatter; color=:ink)
-Main.DocsFits.fit_figure((bands + observed) * config(height=320);
+Main.DocsFits.fit_figure((bands + observed) * config(width=640, height=320);
     caption="Posterior predictive median with 50 % and 95 % bands, and the observations")
 ```
 

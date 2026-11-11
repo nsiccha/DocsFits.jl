@@ -60,8 +60,19 @@ const isDark = () => document.documentElement.classList.contains('dark')
 const blocks = () =>
   Array.from(document.querySelectorAll<HTMLElement>('div[class*="language-vega-lite"]'))
 
+// AlgebraOfVega exports a theme-following colour (`visual(...; color=:ink)`) as
+// the named style `aov-ink`, fixed at #333 outside AlgebraOfVega's own runtime;
+// draw it in the docs' text colour instead, so it reads in both themes.
+function themed(spec: any, dark: boolean) {
+  const ink = spec?.config?.style?.['aov-ink']
+  if (!ink) return spec
+  const copy = structuredClone(spec)
+  copy.config.style['aov-ink'] = { ...ink, color: vegaConfig(dark).title.color }
+  return copy
+}
+
 function embed(host: HTMLElement, spec: any) {
-  return vegaEmbed(host, spec, {
+  return vegaEmbed(host, themed(spec, isDark()), {
     actions: false,
     renderer: 'svg',
     config: vegaConfig(isDark()),
