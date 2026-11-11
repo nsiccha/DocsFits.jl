@@ -314,10 +314,7 @@ end
 function Base.showerror(io::IO, err::MissingFitError)
     print(io, "MissingFitError: the docs fit `", err.label, "` (key ", err.key, ") is not in the release: ",
           err.url, " answered 404. A docs build never samples. Run the fit locally:\n\n    ",
-          err.command, "\n\nthen upload its summary (`DocsFits.publish`) and build again. ",
-          "The key also depends on the Julia minor version (DynamicObjects' `canonical_hash`; ",
-          "DynamicObjects snag `canonical-hash-d-dfe422b5`): this build runs Julia ",
-          VERSION.major, ".", VERSION.minor, ", and a fit run on another minor version is published under another key.")
+          err.command, "\n\nthen upload its summary (`DocsFits.publish`) and build again.")
 end
 
 """
@@ -476,8 +473,8 @@ end
 
 After a local fit: pack each fit's summary and print, per fit, the bash block
 that uploads it ([`upload_command`](@ref)). Each block is one upload, to run
-where `gh` can write the repository (in the KB: one Command-on-GO each, with
-`host` naming the fleet host that ran the fit).
+where `gh` can write the repository; when the fit ran on another machine, `host`
+names it and the block copies the asset from there over `ssh`.
 """
 function publish(fits::DocsFit...; host::Union{Nothing,AbstractString}=nothing, io::IO=stdout)
     packed = [pack(fit) for fit in fits]

@@ -85,13 +85,13 @@ harness = Harness(HARNESS_VERSION; sample=my_sampler, summarize=my_summary,
 ```julia
 fit = warfarin_pk(harness)
 fit.summary                       # samples once; cached under STORE.cache from then on
-publish(fit; host="gordito")      # packs <key>.tar and prints its upload block
+publish(fit; host="compute-host") # packs <key>.tar and prints its upload block
 ```
 
 The printed block copies the asset from `host` (over `ssh`), checks its sha256,
 uploads it to the release with `gh`, and checks that the public download serves
-the same bytes. It runs wherever `gh` can write the repository; in the KB it is
-one Command-on-GO row per fit. The release itself is created once by the block
+the same bytes. It runs wherever `gh` can write the repository, one block per
+fit, so every upload is a deliberate step. The release itself is created once by the block
 [`release_command`](@ref DocsFits.Fits.release_command) prints, as a
 pre-release so it is never the repository's latest release.
 
@@ -129,11 +129,14 @@ runtime in `config.mts`'s `head` at the versions AlgebraOfVega's
 
 ## Constraints
 
-- **Julia minor version.** The key is DynamicObjects' `canonical_hash`, which
-  today differs between Julia minor versions (1.10 and 1.12 give different keys
-  for the same content; DynamicObjects snag `canonical-hash-d-dfe422b5`). Until
-  that is resolved, build the docs on the Julia minor version the fits ran on.
-  The summary itself loads across versions.
+- **Julia version.** The key is DynamicObjects' `canonical_hash`, which is the
+  same on every Julia version from 1.10 on (DynamicObjects 0.5.16 and later): a
+  fit run on Julia 1.10 is found by a docs build on 1.12. The summary itself
+  loads across versions too. Two kinds of input still hash differently per
+  Julia version, so keep them out of the program, data, settings and seed:
+  anonymous functions and closures, and a `Dict` or `Set` inside an arbitrary
+  struct or array wrapper (Julia 1.13 changed their iteration order). A `Dict`
+  directly in the data, or in a tuple, named tuple or array there, is fine.
 - **The label is not part of the key.** It names the fit in the local cache and
   on the page; keep it out of the summary's tables.
 - **Data that hashes the same in every process**: plain arrays, tuples, named

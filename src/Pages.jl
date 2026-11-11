@@ -36,10 +36,15 @@ function results_table(table; columns=nothing, select=row -> true, sigdigits::In
     for row in kept
         push!(cells, [cell_text(getproperty(row, column); sigdigits) for (column, _) in columns])
     end
-    return Markdown.MD([Markdown.Table(cells, fill(:l, length(columns)))])
+    return markdown_table(cells, fill(:l, length(columns)))
 end
 
 results_table(fit::DocsFit, name::Symbol; kwargs...) = results_table(fit_table(fit, name); kwargs...)
+
+# A Markdown table cell is a vector of inline elements. A bare String cell reaches
+# Documenter as one interpolated value per character: a warning each, and no
+# Markdown escaping.
+markdown_table(rows, align) = Markdown.MD([Markdown.Table([Any[Any[text] for text in row] for row in rows], align)])
 
 cell_text(value::AbstractFloat; sigdigits) = isfinite(value) ? string(round(value; sigdigits)) : string(value)
 cell_text(value::Union{Nothing,Missing}; sigdigits) = ""
@@ -74,7 +79,7 @@ function quantity_table(table; select=row -> true, sigdigits::Integer=4)
                       cell_text(row.description; sigdigits), cell_text(row.median; sigdigits), interval,
                       cell_text(row.rhat; sigdigits=4), ess_text(row.ess_bulk), ess_text(row.ess_tail)])
     end
-    return Markdown.MD([Markdown.Table(cells, [:l, :l, :l, :r, :r, :r, :r, :r])])
+    return markdown_table(cells, [:l, :l, :l, :r, :r, :r, :r, :r])
 end
 
 quantity_table(fit::DocsFit, name::Symbol; kwargs...) = quantity_table(fit_table(fit, name); kwargs...)
@@ -93,7 +98,7 @@ function receipt_table(fit::DocsFit)
     for (key, value) in fit_receipt(fit)
         push!(cells, [key, value])
     end
-    return Markdown.MD([Markdown.Table(cells, [:l, :l])])
+    return markdown_table(cells, [:l, :l])
 end
 
 """

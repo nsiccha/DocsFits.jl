@@ -70,10 +70,13 @@ quantity_table(fit, :population)
 chains. The harness version is part of the key: bump it when `sample` or
 `summarize` changes what it computes.
 
-**Julia version.** The key is DynamicObjects' `canonical_hash`, which today
-differs between Julia minor versions (DynamicObjects snag
-`canonical-hash-d-dfe422b5`); patch versions agree. Run the fits and the docs build
-on the same Julia minor version.
+**Julia version.** The key is DynamicObjects' `canonical_hash`, which is the same
+on every Julia version from 1.10 on (DynamicObjects 0.5.16 and later), so a fit
+run on one Julia version is found by a docs build on another. Two kinds of input
+still hash differently per Julia version, so keep them out of the program, data,
+settings and seed: anonymous functions and closures, and a `Dict` or `Set`
+inside an arbitrary struct or array wrapper. A `Dict` directly in the data, or
+in a tuple, named tuple or array there, is fine.
 
 See the [documentation](https://nsiccha.github.io/DocsFits.jl/dev/) for the whole
 flow, the page helpers and the current constraints.

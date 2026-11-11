@@ -1,6 +1,7 @@
 using Test, Markdown, Sockets, Tar
 using DynamicObjects: @is_cached, PropertyComputationError, unwrap_error
 using AlgebraOfVega
+import Documenter
 include(joinpath(@__DIR__, "toy.jl"))
 
 "A minimal HTTP server standing in for a release: serves `dir/<name>` under `/docs-fits/<name>`, 404 otherwise."
@@ -32,6 +33,13 @@ function serve(dir)
     return (; server, url="http://127.0.0.1:$port/docs-fits")
 end
 
+"How many interpolated Julia values Documenter finds in `md` (a table cell that is not inline content shows up as one per character)."
+function interpolated_values(md)
+    node = convert(Documenter.MarkdownAST.Node, md)
+    walk(node) = (node.element isa Documenter.MarkdownAST.JuliaValue) + sum(walk, node.children; init=0)
+    return walk(node)
+end
+
 store_at(dir; url="https://example.invalid/docs-fits") =
     FitStore(; repo="nsiccha/DocsFitsToy.jl", cache=joinpath(dir, "cache"), url)
 
@@ -60,6 +68,13 @@ end
             """
         key_elsewhere = readchomp(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`)
         @test key_elsewhere == fit.key
+
+        # The same on every Julia version from 1.10 on (DynamicObjects 0.5.16), so a
+        # fit run on one version is found by a docs build on another. Both digests
+        # were computed on Julia 1.10.12; a Dict in the data hashes by its entries.
+        @test fit.key == "7d7bcead068647be47ea643e71e84884b463d951"
+        dict_data = (; mu=1.5, y=[1.0, 2.0, 3.0], groups=Dict("a" => 1, "b" => 2, "c" => 3))
+        @test toy_fit(store; data=dict_data).key == "f3ae11be6fd1da7c54a5a0f81b90402e804e7a54"
 
         # What changes the key: program, data, settings, seed, harness version.
         @test toy_fit(store; program="parameters { real phi; }").key != fit.key
@@ -214,6 +229,8 @@ end
         @test occursin(fit.key, receipt) && occursin("n_chains=2, n_draws=200", receipt)
 
         ppc = string(results_table(fit, :ppc; columns=[:x => "x", :q50 => "median"]))
+        tables = (quantity_table(fit, :quantities), receipt_table(fit), results_table(fit, :ppc))
+        @test all(==(0) ∘ interpolated_values, tables)   # Documenter reads every cell as text
         @test occursin("median", ppc) && occursin("2.5", ppc)
         @test_throws ArgumentError results_table(fit, :ppc; columns=[:nope => "nope"])
         @test_throws ArgumentError quantity_table(fit, :ppc)
@@ -248,4 +265,6 @@ end
         printed = sprint(io -> publish(fit; io))
         @test occursin(packed.sha256, printed) && occursin("toy model", printed)
     end
+
+    include("changelog.jl")
 end
