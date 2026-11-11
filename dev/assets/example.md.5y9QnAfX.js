@@ -3,7 +3,7 @@ import{_ as s,o as i,c as q,ao as o}from"./chunks/framework.BPhO1EtZ.js";const E
 <span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D;"># needs no MCMC sampler. Included by docs/make.jl (which builds the fit with a</span></span>
 <span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D;"># version-only harness and never samples) and run as a script to fit and pack:</span></span>
 <span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D;">#</span></span>
-<span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D;">#   julia --project=docs docs/fits.jl [fleet host the upload block copies from]</span></span>
+<span class="line"><span style="--shiki-light:#6A737D;--shiki-dark:#6A737D;">#   julia --project=docs docs/fits.jl [host the upload block copies the asset from]</span></span>
 <span class="line"></span>
 <span class="line"><span style="--shiki-light:#D73A49;--shiki-dark:#F97583;">using</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;"> DocsFits, LinearAlgebra, Random, Statistics</span></span>
 <span class="line"><span style="--shiki-light:#D73A49;--shiki-dark:#F97583;">import</span><span style="--shiki-light:#24292E;--shiki-dark:#E1E4E8;"> MCMCDiagnosticTools</span></span>
