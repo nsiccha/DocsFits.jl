@@ -1,0 +1,17 @@
+[deps]
+AlgebraOfVega = "a2420894-485a-4f42-a4fc-c4323ec6fb2b"
+DocsFits = "66c51dce-5c3a-463d-ac68-e5e6d4c53273"
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+MCMCDiagnosticTools = "be115224-59cd-429b-ad48-344e309966f0"
+Markdown = "d6f4376e-aef5-505a-96c1-9c027394607a"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+
+[sources.AlgebraOfVega]
+rev = "dev"
+url = "https://github.com/nsiccha/AlgebraOfVega.jl"
+
+[sources.DocsFits]
+path = ".."

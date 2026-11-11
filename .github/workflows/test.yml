@@ -1,0 +1,56 @@
+name: Run tests
+on:
+  push:
+    branches: [master, main, dev]
+  pull_request:
+    types: [opened, edited]
+permissions:
+  actions: write       # let julia-actions/cache evict its own caches
+  contents: read
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        julia-version: ['lts', '1', 'pre']
+        julia-arch: [x64]
+        os: [ubuntu-latest, windows-latest, macOS-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure git for private repos
+        run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.julia-version }}
+          arch: ${{ matrix.julia-arch }}
+      - uses: julia-actions/cache@v2
+      # The unregistered dependencies, cloned outside the checkout and developed in
+      # one batch with the package (ci skill §5, §5.2). Every [sources] table in these
+      # throwaway copies is stripped first: Julia 1.11+ honours them, and a url/rev
+      # source conflicts with the path develop (ci skill §5.1).
+      - name: Provide the unregistered dependencies
+        shell: bash
+        run: |
+          deps="$RUNNER_TEMP/ci-deps"
+          mkdir -p "$deps"
+          git clone -q https://github.com/nsiccha/Treebars.jl "$deps/Treebars.jl"
+          git clone -q -b dev https://github.com/nsiccha/HTMX.jl "$deps/HTMX.jl"
+          git clone -q -b devibe https://github.com/nsiccha/HTMXObjects.jl "$deps/HTMXObjects.jl"
+          git clone -q -b pre-inference https://github.com/nsiccha/DynamicObjects.jl "$deps/DynamicObjects.jl"
+          git clone -q -b dev https://github.com/nsiccha/AlgebraOfVega.jl "$deps/AlgebraOfVega.jl"
+          julia --project=test -e '
+            import TOML
+            deps = joinpath(ENV["RUNNER_TEMP"], "ci-deps")
+            clones = [joinpath(deps, name) for name in ("Treebars.jl", "HTMX.jl", "HTMXObjects.jl", "DynamicObjects.jl", "AlgebraOfVega.jl")]
+            for dir in [pwd(), joinpath(pwd(), "test"), clones...]
+              project = joinpath(dir, "Project.toml")
+              spec = TOML.parsefile(project)
+              haskey(spec, "sources") || continue
+              delete!(spec, "sources")
+              open(io -> TOML.print(io, spec), project, "w")
+            end
+            using Pkg
+            Pkg.develop([PackageSpec(path=pwd()); [PackageSpec(path=clone) for clone in clones]])
+            Pkg.instantiate()'
+      - name: Run tests
+        run: julia --project=test test/runtests.jl

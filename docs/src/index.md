@@ -1,0 +1,140 @@
+```@raw html
+---
+layout: home
+
+hero:
+  name: "DocsFits.jl"
+  text: "Model fits for public docs, run once per content key"
+  tagline: The summary a page shows travels as a GitHub release asset named by its key. A docs build fetches it and never samples.
+  actions:
+    - theme: brand
+      text: How it works
+      link: "#how-it-works"
+    - theme: alt
+      text: API
+      link: /api
+---
+```
+
+## How it works
+
+A page that shows a fitted model needs the fit's numbers, but a docs build must
+not sample, and the numbers are regenerable, so they are not committed either.
+DocsFits keeps three things apart:
+
+- **The fit runs once per content key**, on a machine that can sample. A
+  [`DocsFit`](@ref DocsFits.Fits.DocsFit) is a DynamicObjects type whose `key`
+  is the `canonical_hash` of the emitted program, the data, the sampler
+  settings, the seed and the harness version. The fit reruns exactly when one of
+  them changes: never on a prose edit, never on a schedule.
+- **The summary travels as a release asset.** After a local fit,
+  [`publish`](@ref DocsFits.Fits.publish) packs the cached summary (the tables a
+  page shows, the posterior predictive quantiles and a receipt, about 100 KB) as
+  `<key>.tar` and prints the bash block that uploads it to the package's
+  `docs-fits` release. Each upload is one approval. Draws stay on the machine
+  that sampled them.
+- **A docs build fetches by key.** [`docs_summary`](@ref DocsFits.Fits.docs_summary)
+  reads the summary from the local cache, else downloads `<key>.tar` from the
+  release (a public repository needs no credential). A missing asset fails the
+  build with a [`MissingFitError`](@ref DocsFits.Fits.MissingFitError) that names
+  the command running the fit. The guard is `@is_cached`: the docs side never
+  samples, and its harness carries no sampler at all.
+
+Page helpers render the summary at build time: [`quantity_table`](@ref DocsFits.Pages.quantity_table)
+(quantity, unit, median, 95 % interval, R-hat, bulk and tail ESS),
+[`receipt_table`](@ref DocsFits.Pages.receipt_table), [`results_table`](@ref DocsFits.Pages.results_table)
+and [`fit_figure`](@ref DocsFits.Pages.fit_figure), which draws an
+AlgebraOfVega figure from the summary, so no image is committed.
+
+## Define a package's fits once
+
+Put the fits in one file that both the fit script and `docs/make.jl` include.
+The harness is the package's own sampling code; the docs side constructs the
+same fits with a version-only harness.
+
+```julia
+using DocsFits
+
+const STORE = FitStore(; repo="nsiccha/MyPackage.jl",
+                         cache=joinpath(@__DIR__, "fits-cache"))   # gitignored
+const HARNESS_VERSION = 1   # bump when `sample` or `summarize` changes what it computes
+
+warfarin_pk(harness) = DocsFit("warfarin two-stage PK";
+    program=stan_code(warfarin_pk_model()),       # the emitted program
+    data=warfarin_data(),                         # plain arrays and named tuples
+    settings=(; n_chains=4, n_draws=1000),
+    seed=20261110,
+    harness, store=STORE,
+    command="julia -t 4 --project=test research/warfarin/fit.jl")
+```
+
+The harness's `sample(fit)` returns `(; draws, more...)` with the draws as an
+array, coordinates × draws × chains; every other field (seconds, divergent
+transitions, omitted chains) goes into the receipt. `summarize(fit, draws, info)`
+returns a named tuple of tables. A quantity table has the columns `quantity`,
+`unit`, `description`, `median`, `q025`, `q975`, `rhat`, `ess_bulk` and
+`ess_tail`.
+
+```julia
+harness = Harness(HARNESS_VERSION; sample=my_sampler, summarize=my_summary,
+                  description="WarmupHMC completion_warmup_mcmc", packages=[MyPackage, WarmupHMC])
+```
+
+## Run a fit and publish it
+
+```julia
+fit = warfarin_pk(harness)
+fit.summary                       # samples once; cached under STORE.cache from then on
+publish(fit; host="gordito")      # packs <key>.tar and prints its upload block
+```
+
+The printed block copies the asset from `host` (over `ssh`), checks its sha256,
+uploads it to the release with `gh`, and checks that the public download serves
+the same bytes. It runs wherever `gh` can write the repository; in the KB it is
+one Command-on-GO row per fit. The release itself is created once by the block
+[`release_command`](@ref DocsFits.Fits.release_command) prints, as a
+pre-release so it is never the repository's latest release.
+
+## Render a fit on a page
+
+````markdown
+```@eval
+Main.DocsFits.quantity_table(Main.warfarin_pk(Main.DocsFits.Harness(Main.HARNESS_VERSION)), :population)
+```
+
+```@eval
+using AlgebraOfVega
+fit = Main.warfarin_pk(Main.DocsFits.Harness(Main.HARNESS_VERSION))
+Main.DocsFits.fit_figure(fit, :ppc; caption="Posterior predictive bands per subject") do rows
+    data(rows) * mapping(:time, :q50; layout=:subject) * lineribbon(bands=[:q025 => :q975, :q25 => :q75])
+end
+```
+````
+
+## The docs build
+
+In `docs/make.jl`, include the fits file and keep `:eval_block` failures fatal,
+so a fit missing from the release fails the build instead of leaving an empty
+table:
+
+```julia
+makedocs(...; warnonly=Documenter.except(:eval_block))
+```
+
+Figures are fenced ```` ```vega-lite ```` blocks. Copy the theme script that
+draws them with `DocsFits.vitepress_theme_install("docs/src/.vitepress/theme")`,
+call `setupVegaFigures(router)` in the theme's `enhanceApp`, and load the Vega
+runtime in `config.mts`'s `head` at the versions AlgebraOfVega's
+`vega_cdn_urls()` returns (vega 5.33.1, vega-lite 5.23.0, vega-embed 6.29.0).
+
+## Constraints
+
+- **Julia minor version.** The key is DynamicObjects' `canonical_hash`, which
+  today differs between Julia minor versions (1.10 and 1.12 give different keys
+  for the same content; DynamicObjects snag `canonical-hash-d-dfe422b5`). Until
+  that is resolved, build the docs on the Julia minor version the fits ran on.
+  The summary itself loads across versions.
+- **The label is not part of the key.** It names the fit in the local cache and
+  on the page; keep it out of the summary's tables.
+- **Data that hashes the same in every process**: plain arrays, tuples, named
+  tuples and dictionaries, or a `DataFrame` with DataFrames and Arrow loaded.
