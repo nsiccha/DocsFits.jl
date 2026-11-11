@@ -30,7 +30,7 @@ jobs:
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
       - uses: julia-actions/setup-julia@v2
         with:
-          version: '1.10'   # the minor version the docs fits ran on: the key depends on it (DynamicObjects snag canonical-hash-d-dfe422b5)
+          version: '1'
       - uses: julia-actions/cache@v2
       # The unregistered dependencies, cloned outside the checkout and developed in
       # one batch with the package (ci skill §5); every [sources] table in these

@@ -1,0 +1,35 @@
+# Changelog
+
+A change that adds or changes public API, or documented behaviour a dependant
+can rely on, bumps the patch version and adds its entry under a new heading at
+the top of this file, so a dependant can state that version as its `[compat]`
+floor.
+
+## 0.1.1
+
+- A fit's key is the same on every Julia version from 1.10 on. DocsFits now
+  requires DynamicObjects 0.5.16, whose `canonical_hash` no longer depends on
+  the Julia minor version, so a fit run on Julia 1.10 is found by a docs build
+  on Julia 1.12. Keys computed on Julia 1.10 do not change; keys computed on
+  1.11 or later change once, to the 1.10 values. Anonymous functions and
+  closures, and a `Dict` or `Set` inside an arbitrary struct or array wrapper,
+  still hash differently per Julia version.
+- `MissingFitError` no longer says that the key depends on the Julia minor
+  version.
+- `quantity_table`, `results_table` and `receipt_table` hold each cell as
+  Markdown inline content. A bare string cell reached Documenter as one
+  interpolated value per character, with a warning for each and no Markdown
+  escaping.
+
+## 0.1.0
+
+- `DocsFits.Fits`: `DocsFit`, whose `key` is the content hash of the program,
+  data, settings, seed and harness version; `FitStore`, `Harness`; the
+  docs-build entry point `docs_summary`, which reads the local cache or fetches
+  the packed summary from the repository's `docs-fits` release by key, and
+  never samples (`MissingFitError` names the command that runs the fit);
+  `pack`, `unpack!`, `fetch!`, `publish`, `upload_command`, `release_command`;
+  `fit_table`, `fit_receipt`, `asset_name`, `asset_url`.
+- `DocsFits.Pages`: `quantity_table`, `results_table`, `receipt_table`,
+  `vega_figure`, and `fit_figure` (with AlgebraOfVega loaded), plus the VitePress
+  component that draws the figures (`DocsFits.vitepress_theme_install`).

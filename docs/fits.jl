@@ -3,7 +3,7 @@
 # needs no MCMC sampler. Included by docs/make.jl (which builds the fit with a
 # version-only harness and never samples) and run as a script to fit and pack:
 #
-#   julia --project=docs docs/fits.jl [fleet host the upload block copies from]
+#   julia --project=docs docs/fits.jl [host the upload block copies the asset from]
 
 using DocsFits, LinearAlgebra, Random, Statistics
 import MCMCDiagnosticTools
