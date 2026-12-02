@@ -30,6 +30,19 @@ using Test, SHA, DocsFits
             chmod(path, 0o755)
         end
         store = FitStore(; repo="example/fixture", cache=joinpath(work, "cache"))
+        corrupt = joinpath(work, "corrupt.tar")
+        write(corrupt, "corrupt bytes")
+        function run_upload(packed; host, download=packed.path)
+            block = upload_command(packed; host)
+            cmd = Cmd(`bash -c $block`; dir=work)
+            cmd = addenv(cmd, "PATH" => bin * ":" * ENV["PATH"],
+                         "DOCSFITS_TEST_ASSET" => download)
+            logfile = joinpath(work, "command.log")
+            process = open(logfile, "w") do output
+                run(pipeline(ignorestatus(cmd); stdout=output, stderr=output))
+            end
+            return process.exitcode, read(logfile, String)
+        end
         for name in ("plain", "space in path", "a'quote",
                      raw"literal $HOME `printf substituted` $(touch injected) *")
             dir = mkpath(joinpath(work, name))
@@ -38,18 +51,20 @@ using Test, SHA, DocsFits
             packed = PackedFit("fixture", "key", path, "fixture.tar",
                                bytes2hex(open(sha256, path)), store)
             for host in (nothing, "fixture-host")
-                block = upload_command(packed; host)
-                cmd = Cmd(`bash -c $block`; dir=work)
-                cmd = addenv(cmd, "PATH" => bin * ":" * ENV["PATH"],
-                             "DOCSFITS_TEST_ASSET" => path)
-                logfile = joinpath(work, "command.log")
-                process = open(logfile, "w") do output
-                    run(pipeline(ignorestatus(cmd); stdout=output, stderr=output))
-                end
-                log = read(logfile, String)
-                @test process.exitcode == 0
+                exitcode, log = run_upload(packed; host)
+                @test exitcode == 0
                 @test occursin("serves " * packed.sha256, log)
                 @test !ispath(joinpath(work, "injected"))
+                if name == "plain"
+                    bad_source = PackedFit(packed.label, packed.key, corrupt,
+                                           packed.name, packed.sha256, packed.store)
+                    exitcode, log = run_upload(bad_source; host)
+                    @test exitcode != 0
+                    @test occursin("the copied asset is not " * packed.sha256, log)
+                    exitcode, log = run_upload(packed; host, download=corrupt)
+                    @test exitcode != 0
+                    @test occursin("does not serve " * packed.sha256, log)
+                end
             end
         end
     end
