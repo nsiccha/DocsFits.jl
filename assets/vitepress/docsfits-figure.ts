@@ -79,6 +79,50 @@ function embed(host: HTMLElement, spec: any) {
   })
 }
 
+type Figure = {
+  spec: any
+  result?: { finalize(): void }
+  pending: boolean
+  redraw: boolean
+}
+
+const figures = new Map<HTMLElement, Figure>()
+
+// Vega views own timers and external event listeners. Removing their SVG is
+// not enough: dispose of each embed result when it is replaced or unmounted.
+function removeDetachedFigures() {
+  for (const [host, figure] of figures) {
+    if (host.isConnected) continue
+    figure.result?.finalize()
+    figure.result = undefined
+    figures.delete(host)
+  }
+}
+
+async function renderFigure(host: HTMLElement, figure: Figure) {
+  figure.redraw = true
+  if (figure.pending) return
+  figure.pending = true
+  // Only one embed may write to a host at a time. A theme change during an
+  // embed requests one further draw using the latest palette.
+  do {
+    figure.redraw = false
+    figure.result?.finalize()
+    figure.result = undefined
+    try {
+      const result = await embed(host, figure.spec)
+      if (!host.isConnected || figure.redraw) result.finalize()
+      else figure.result = result
+    } catch (err) {
+      if (host.isConnected && !figure.redraw) {
+        host.textContent = 'Figure unavailable: ' + String(err)
+      }
+    }
+  } while (host.isConnected && figure.redraw)
+  figure.pending = false
+  if (!host.isConnected) figures.delete(host)
+}
+
 function renderOne(wrapper: HTMLElement) {
   const code = wrapper.querySelector('code')
   if (!code) return
@@ -103,18 +147,15 @@ function renderOne(wrapper: HTMLElement) {
   const host = document.createElement('div')
   host.className = 'vega-figure'
   wrapper.replaceWith(host)
-  ;(host as any).__vegaSpec = spec
-  embed(host, spec).catch((err: any) => {
-    host.textContent = 'Figure unavailable: ' + String(err)
-  })
+  const figure = { spec, pending: false, redraw: false }
+  figures.set(host, figure)
+  void renderFigure(host, figure)
 }
 
 // The palette is baked into the drawn SVG, so a theme toggle re-embeds.
 function rerenderExisting() {
-  document.querySelectorAll<HTMLElement>('.vega-figure').forEach(host => {
-    const spec = (host as any).__vegaSpec
-    if (spec) embed(host, spec).catch(() => {})
-  })
+  removeDetachedFigures()
+  for (const [host, figure] of figures) void renderFigure(host, figure)
 }
 
 function waitForVega(attempt = 0) {
@@ -131,7 +172,10 @@ function waitForVega(attempt = 0) {
 export function setupVegaFigures(router: any) {
   if (typeof window === 'undefined') return // SSR build: nothing to draw
 
-  const schedule = () => requestAnimationFrame(() => waitForVega())
+  const schedule = () => requestAnimationFrame(() => {
+    removeDetachedFigures()
+    waitForVega()
+  })
 
   // First paint, then every SPA navigation: VitePress swaps page content
   // without a reload, so the next page's figures have never been embedded.
@@ -142,7 +186,13 @@ export function setupVegaFigures(router: any) {
     schedule()
   }
 
-  new MutationObserver(() => rerenderExisting()).observe(document.documentElement, {
+  let dark = isDark()
+  new MutationObserver(() => {
+    const next = isDark()
+    if (next === dark) return
+    dark = next
+    rerenderExisting()
+  }).observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['class'],
   })
