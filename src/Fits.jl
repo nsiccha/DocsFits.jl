@@ -448,6 +448,7 @@ function upload_command(packed::PackedFit; host::Union{Nothing,AbstractString}=n
     remote_command = "cat -- " * shell_quote(packed.path)
     fetch_asset = isnothing(host) ? "cp $(shell_quote(packed.path)) \"\$work/\$asset\"" :
                   "ssh -- $(shell_quote(host)) $(shell_quote(remote_command)) > \"\$work/\$asset\""
+    # macOS sha256sum requires an explicit checksum-list operand; '-' is stdin.
     """
     set -euo pipefail
     repo=$(shell_quote(packed.store.repo))
@@ -458,7 +459,7 @@ function upload_command(packed::PackedFit; host::Union{Nothing,AbstractString}=n
     work="\$(mktemp -d)"
     trap 'rm -rf "\$work"' EXIT
     $fetch_asset
-    echo "\$sha  \$work/\$asset" | sha256sum --check --status || { echo "the copied asset is not \$sha" >&2; exit 1; }
+    echo "\$sha  \$work/\$asset" | sha256sum --check --status - || { echo "the copied asset is not \$sha" >&2; exit 1; }
     gh release view "\$tag" --repo "\$repo" > /dev/null || { echo "\$repo has no release \$tag; create it first" >&2; exit 1; }
     if gh release view "\$tag" --repo "\$repo" --json assets --jq '.assets[].name' | grep -qxF "\$asset"; then
       echo "\$asset is already in \$repo \$tag; checking that it has the same bytes"
@@ -466,7 +467,7 @@ function upload_command(packed::PackedFit; host::Union{Nothing,AbstractString}=n
       gh release upload "\$tag" "\$work/\$asset" --repo "\$repo"
     fi
     curl -fsSL "\$url" -o "\$work/check"
-    echo "\$sha  \$work/check" | sha256sum --check --status || { echo "\$url does not serve \$sha" >&2; exit 1; }
+    echo "\$sha  \$work/check" | sha256sum --check --status - || { echo "\$url does not serve \$sha" >&2; exit 1; }
     echo "OK: \$url serves \$sha"
     """
 end
