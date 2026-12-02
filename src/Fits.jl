@@ -443,8 +443,11 @@ locally. An asset of that name that is already in the release is left alone
 when it has the same bytes and fails the block otherwise.
 """
 function upload_command(packed::PackedFit; host::Union{Nothing,AbstractString}=nothing)
+    # ssh joins its command arguments and a remote shell parses them again.
+    # Quote the path for that shell, then the whole command for the local one.
+    remote_command = "cat -- " * shell_quote(packed.path)
     fetch_asset = isnothing(host) ? "cp $(shell_quote(packed.path)) \"\$work/\$asset\"" :
-                  "ssh $(shell_quote(host)) cat $(shell_quote(packed.path)) > \"\$work/\$asset\""
+                  "ssh -- $(shell_quote(host)) $(shell_quote(remote_command)) > \"\$work/\$asset\""
     """
     set -euo pipefail
     repo=$(shell_quote(packed.store.repo))

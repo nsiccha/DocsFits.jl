@@ -258,7 +258,7 @@ end
         end
         @test occursin(packed.sha256, local_block) && occursin(packed.name, local_block)
         @test occursin("cp '$(packed.path)'", local_block)
-        @test occursin("ssh 'gordito' cat '$(packed.path)'", remote_block)
+        @test occursin("ssh -- 'gordito' ", remote_block)
         @test occursin("repo='nsiccha/DocsFitsToy.jl'", local_block)
         @test occursin("gh release upload", local_block)
         @test occursin("--prerelease", release_command(store))
@@ -266,5 +266,8 @@ end
         @test occursin(packed.sha256, printed) && occursin("toy model", printed)
     end
 
+    # The command block targets a POSIX host; the fixture supplies executable
+    # shell stand-ins for ssh/gh/curl, with no network or publication.
+    Sys.isunix() && include("upload_command.jl")
     include("changelog.jl")
 end
