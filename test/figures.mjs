@@ -10,13 +10,25 @@ const source = stripTypeScriptTypes(readFileSync(
   new URL('../assets/vitepress/docsfits-figure.ts', import.meta.url), 'utf8',
 )).replace('export function setupVegaFigures', 'function setupVegaFigures')
 
-function fixture({ aov = true, vega = true, json = '{"mark":"point"}' } = {}) {
+function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"point"}' } = {}) {
   const nodes = [], frames = [], timers = [], embeds = [], routes = []
+  const page = { children: nodes, insertBefore(note, wrapper) {
+    note.classList.node = note
+    wrapper.previousElementSibling = note
+    nodes.splice(nodes.indexOf(wrapper), 0, note)
+  } }
   function element(className = '') {
     return {
-      className, textContent: '', isConnected: false, attributes: {},
+      className, textContent: '', isConnected: false, attributes: {}, children: [],
       classList: { contains(name) { return this.node.className.split(' ').includes(name) } },
       setAttribute(key, value) { this.attributes[key] = value },
+      appendChild(child) { child.parentElement = this; this.children.push(child) },
+      insertAdjacentElement(position, sibling) {
+        assert.equal(position, 'afterend')
+        sibling.parentElement = this.parentElement
+        const siblings = this.parentElement.children
+        siblings.splice(siblings.indexOf(this) + 1, 0, sibling)
+      },
     }
   }
   function addFence(text = json) {
@@ -25,26 +37,31 @@ function fixture({ aov = true, vega = true, json = '{"mark":"point"}' } = {}) {
     wrapper.isConnected = true
     // innerHTML is deliberately not the JSON: Shiki supplies styled spans.
     wrapper.querySelector = () => ({ textContent: text, innerHTML: '<span>wrong</span>' })
-    wrapper.parentElement = { insertBefore(note) {
-      note.classList.node = note
-      wrapper.previousElementSibling = note
-      nodes.splice(nodes.indexOf(wrapper), 0, note)
-    } }
+    wrapper.parentElement = page
     wrapper.replaceWith = host => {
       wrapper.isConnected = false
       host.isConnected = true
+      host.parentElement = page
       nodes.splice(nodes.indexOf(wrapper), 1, host)
     }
     nodes.push(wrapper)
     return wrapper
   }
   const wrapper = addFence()
+  const receipt = element('receipt-table')
+  if (controls) nodes.push(receipt)
+  const descendants = node => [node, ...(node.children || []).flatMap(descendants)]
   const document = {
     createElement: () => element(),
-    getElementById: id => nodes.find(node => node.id === id),
+    getElementById: id => nodes.flatMap(descendants).find(node => node.id === id),
     querySelectorAll: () => nodes.filter(node => node.isConnected && node.className.includes('language-vega-lite')),
   }
-  const runtime = { embed(id, spec, options) { embeds.push({ id, spec, options }); return Promise.resolve() } }
+  const runtime = { embed(id, spec, options) {
+    embeds.push({ id, spec, options })
+    // AoV may insert interval/ribbon controls beside its plot element.
+    if (controls) document.getElementById(id).insertAdjacentElement('afterend', element('aov-intervals'))
+    return Promise.resolve()
+  } }
   const context = createContext({
     document, window: {},
     requestAnimationFrame: callback => frames.push(callback),
@@ -57,7 +74,7 @@ function fixture({ aov = true, vega = true, json = '{"mark":"point"}' } = {}) {
   context.setupVegaFigures(router)
   const frame = () => { for (const callback of frames.splice(0)) callback() }
   frame()
-  return { wrapper, nodes, embeds, timers, context, runtime, addFence, routes,
+  return { wrapper, receipt, nodes, embeds, timers, context, runtime, addFence, routes,
     navigate(to = '/next') { router.onAfterRouteChange(to); frame() },
   }
 }
@@ -72,7 +89,14 @@ test('raw fenced JSON reaches AoV unchanged with SVG and neutral boxplot options
     config: { boxplot: { median: { color: 'currentColor' }, rule: { color: 'currentColor' }, ticks: { fill: 'currentColor' } } } })
   assert.equal(f.wrapper.isConnected, false)
   assert.equal(f.nodes[0].className, 'vega-figure')
-  assert.equal(f.nodes[0].id, f.embeds[0].id)
+  assert.equal(f.nodes[0].children[0].id, f.embeds[0].id)
+})
+
+test('AoV sibling controls stay inside the figure without shifting page content', () => {
+  const f = fixture({ controls: true })
+  assert.equal(f.nodes.length, 2)
+  assert.equal(f.nodes[1], f.receipt)
+  assert.equal(f.nodes[0].children[1].className, 'aov-intervals')
 })
 
 test('later routes retain existing hooks and embed each new fence once with unique ids', () => {
@@ -84,7 +108,7 @@ test('later routes retain existing hooks and embed each new fence once with uniq
   f.navigate('/second')
   assert.deepEqual(f.routes, ['/second', '/second'])
   assert.equal(f.embeds.length, 2)
-  assert.equal(new Set(f.nodes.map(n => n.id).filter(Boolean)).size, 3)
+  assert.equal(new Set([...f.embeds.map(e => e.id), 'docsfits-figure-2']).size, 3)
   assert.ok(f.nodes.includes(caption))
 })
 

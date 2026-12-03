@@ -13,6 +13,8 @@ floor.
   filenames, without sampling again or replacing release assets.
 - Updated dependency floors, CI actions and the docs template, including the
   published Julia 1.10-compatible PrecompileTools and bundled Node 26 repairs.
+- VitePress figures contain AoV's plot controls within the figure host, so
+  hydration preserves following content such as the fit receipt table.
 
 ## 0.1.3
 
