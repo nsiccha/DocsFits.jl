@@ -1,7 +1,7 @@
 name = "DocsFits"
 uuid = "66c51dce-5c3a-463d-ac68-e5e6d4c53273"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com> and contributors"]
-version = "0.1.2"
+version = "0.1.3"
 
 [deps]
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
@@ -22,7 +22,7 @@ DocsFitsAlgebraOfVegaExt = "AlgebraOfVega"
 DynamicObjects = {url = "https://github.com/nsiccha/DynamicObjects.jl", rev = "pre-inference"}
 
 [compat]
-AlgebraOfVega = "0.2"
+AlgebraOfVega = "0.2.104"
 Dates = "1.10"
 Downloads = "1.6"
 DynamicObjects = "0.5.16"

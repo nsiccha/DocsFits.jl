@@ -4,6 +4,7 @@ import { mathjaxPlugin } from './mathjax-plugin'
 import { juliaReplTransformer } from './julia-repl-transformer'
 import footnote from "markdown-it-footnote";
 import path from 'path'
+import vegaHead from './vega-runtime.mts'
 
 const mathjax = mathjaxPlugin()
 
@@ -42,11 +43,7 @@ export default defineConfig({
     // ['script', {src: '/versions.js'], for custom domains, I guess if deploy_url is available.
     ['script', {src: `${baseTemp.base}siteinfo.js`}],
     // REPLACE_ME_DOCUMENTER_VITEPRESS_NOINDEX
-    // The Vega runtime for the ```vega-lite figures DocsFits.fit_figure emits, at the
-    // versions AlgebraOfVega's vega_cdn_urls() pins; drawn by theme/docsfits-figure.ts.
-    ['script', {src: 'https://cdn.jsdelivr.net/npm/vega@5.33.1'}],
-    ['script', {src: 'https://cdn.jsdelivr.net/npm/vega-lite@5.23.0'}],
-    ['script', {src: 'https://cdn.jsdelivr.net/npm/vega-embed@6.29.0'}],
+    ...vegaHead(baseTemp.base),
   ],
   
   markdown: {

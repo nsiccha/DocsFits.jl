@@ -271,4 +271,5 @@ end
     Sys.isunix() && include("upload_command.jl")
     include("pages.jl")
     include("changelog.jl")
+    include("runtime-assets.jl")
 end
