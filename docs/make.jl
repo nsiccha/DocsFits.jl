@@ -8,6 +8,8 @@ const EXAMPLE_FIT = regression_fit(Harness(HARNESS_VERSION))
 
 # The script that draws ```vega-lite figures, from DocsFits' own assets.
 DocsFits.vitepress_theme_install(joinpath(DOCS_DIR, "src", ".vitepress", "theme"))
+include(joinpath(DOCS_DIR, "vega-runtime.jl"))
+write_vega_runtime(joinpath(DOCS_DIR, "src", ".vitepress", "vega-runtime.mts"))
 
 makedocs(
     sitename = "DocsFits.jl",

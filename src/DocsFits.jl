@@ -39,7 +39,11 @@ Copy DocsFits' VitePress theme files into a docs theme directory (for example
 `docs/src/.vitepress/theme`) and return their paths. `docsfits-figure.ts`
 exports `setupVegaFigures(router)`, which draws every ```` ```vega-lite ````
 fence [`vega_figure`](@ref) and [`fit_figure`](@ref) emit; call it from the
-theme's `enhanceApp`, and load the Vega runtime in `config.mts`'s `head`.
+theme's `enhanceApp`. In `config.mts`'s `head`, load the Vega trio from
+AlgebraOfVega's `vega_cdn_urls()` / `vega_sri_hashes()`, then `aov.css` and
+`aov-runtime.js` from its `vega_vendor_dir()` (AlgebraOfVega ≥ 0.2.104).
+The installer copies the adapter only; the docs build must supply these assets.
+Without the runtime, the fenced specification stays readable.
 """
 function vitepress_theme_install(theme_dir::AbstractString)
     mkpath(theme_dir)

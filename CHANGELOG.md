@@ -5,6 +5,15 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.3
+
+- VitePress figures delegate lifecycle and host theming to AlgebraOfVega
+  0.2.104 or later. Load its `aov-runtime.js` and `aov.css` alongside the
+  Vega trio; the docs build generates content-versioned assets from the
+  installed package. The installer and figure helper signatures are unchanged.
+- Fenced specs remain readable when the runtime is unavailable. Malformed
+  JSON keeps its fence and reports an accessible parse error.
+
 ## 0.1.2
 
 - `results_table` and `quantity_table` read a Tables.jl source only once, so

@@ -2,3 +2,7 @@ Manifest.toml
 /docs/build/
 /docs/node_modules/
 /docs/package-lock.json
+
+# Generated from the installed AlgebraOfVega at docs build time.
+/docs/src/.vitepress/vega-runtime.mts
+/docs/src/public/aov/

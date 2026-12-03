@@ -123,9 +123,20 @@ makedocs(...; warnonly=Documenter.except(:eval_block))
 
 Figures are fenced ```` ```vega-lite ```` blocks. Copy the theme script that
 draws them with `DocsFits.vitepress_theme_install("docs/src/.vitepress/theme")`,
-call `setupVegaFigures(router)` in the theme's `enhanceApp`, and load the Vega
-runtime in `config.mts`'s `head` at the versions AlgebraOfVega's
-`vega_cdn_urls()` returns (vega 5.33.1, vega-lite 5.23.0, vega-embed 6.29.0).
+call `setupVegaFigures(router)` in the theme's `enhanceApp`, and install
+AlgebraOfVega 0.2.104 or later in the docs environment. Load the Vega trio using
+`vega_cdn_urls()` and `vega_sri_hashes()`, then the package's `aov.css` and
+`aov-runtime.js` from `vega_vendor_dir()`. AoV handles host colors, theme
+changes, redraw errors and disposal on navigation. Missing scripts leave the
+specification readable; malformed JSON keeps its fence with a parse error.
+
+This site's [`docs/vega-runtime.jl`](https://github.com/nsiccha/DocsFits.jl/blob/master/docs/vega-runtime.jl)
+generates the VitePress head and copies the runtime and stylesheet to
+`docs/src/public/aov/` under content-hashed filenames. Call
+`write_vega_runtime("docs/src/.vitepress/vega-runtime.mts")` before `makedocs`,
+then import that module in `config.mts` and spread `vegaHead(baseTemp.base)`
+into `head`. The base prefix keeps the assets reachable on versioned docs URLs.
+These are generated build outputs, not maintained copies of the shared runtime.
 
 ## Constraints
 
