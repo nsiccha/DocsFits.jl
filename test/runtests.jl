@@ -135,7 +135,7 @@ end
         @test isfile(packed.path)
         @test packed.sha256 == bytes2hex(open(DocsFits.Fits.sha256, packed.path))
         # The asset holds the summary entry alone, not the draws.
-        @test all(!occursin("draws", entry.path) for entry in Tar.list(packed.path))
+        @test [entry.path for entry in Tar.list(packed.path)] == ["summary.sjl"]
         @test filesize(packed.path) < 100_000
         # Packing again gives the same bytes.
         @test pack(fit; dir=joinpath(work, "repacked")).sha256 == packed.sha256
@@ -149,6 +149,34 @@ end
         unfitted = toy_fit(store_at(joinpath(work, "unfitted")); seed=7)
         err = root_error(() -> pack(unfitted))
         @test err isa ArgumentError && occursin("no cached summary", err.msg)
+    end
+
+    @testset "published summary survives a cache filename change" begin
+        # This is the unchanged public docs-fits release asset, produced before
+        # DynamicObjects 0.5.54 changed every cache-entry filename. Its historical
+        # inputs keep this check independent of later edits to the docs example.
+        # Source: https://github.com/nsiccha/DocsFits.jl/releases/download/docs-fits/49f1c99a106cd24663a12410e28514405760d775.tar
+        archive = joinpath(@__DIR__, "fixtures", "49f1c99a106cd24663a12410e28514405760d775.tar")
+        @test bytes2hex(open(DocsFits.Fits.sha256, archive)) ==
+            "22241a4111efe97ed32adf585762509f63282c26e1186a835fa6a10234a6291f"
+        store = store_at(joinpath(work, "published"))
+        published = DocsFit("linear regression";
+            program="y ~ normal(intercept + slope * x, sigma); intercept, slope ~ normal(0, prior_sd)",
+            data=(;
+                x=[0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5],
+                y=[-0.24, 1.75, 1.29, 2.36, 2.53, 1.52, 3.44, 3.64, 3.95, 3.85, 4.26, 4.62, 5.11, 5.36, 5.01, 5.43, 5.86, 6.3, 5.7, 6.83],
+                sigma=0.5, prior_sd=10.0),
+            settings=(; n_chains=4, n_draws=1000), seed=20261111,
+            harness=Harness(1), store, command="not available in this test")
+        @test published.key == "49f1c99a106cd24663a12410e28514405760d775"
+        @test !@is_cached(published.summary)
+        unpack!(published, archive)
+        @test @is_cached(published.summary)
+        summary = docs_summary(published)
+        @test summary.key == published.key
+        @test summary.tables.coefficients.quantity == ["intercept", "slope"]
+        @test length(summary.tables.predictive.x) == 40
+        @test !isdir(joinpath(store.cache, "draws"))
     end
 
     @testset "docs build: fetch by key, never sample" begin

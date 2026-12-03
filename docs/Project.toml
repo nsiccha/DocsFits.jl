@@ -6,12 +6,11 @@ DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 MCMCDiagnosticTools = "be115224-59cd-429b-ad48-344e309966f0"
 Markdown = "d6f4376e-aef5-505a-96c1-9c027394607a"
+NodeJS = "2bd173c7-0d6d-553b-b6af-13a54713934c"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
-
-[compat]
-AlgebraOfVega = "0.2.104"
 
 [sources.AlgebraOfVega]
 rev = "dev"
@@ -19,3 +18,25 @@ url = "https://github.com/nsiccha/AlgebraOfVega.jl"
 
 [sources.DocsFits]
 path = ".."
+
+[sources.DocumenterVitepress]
+rev = "35f9df9da53662dfc20d7ee2f7dcc0d243e60073"
+url = "https://github.com/nsiccha/DocumenterVitepress.jl.git"
+
+[sources.NodeJS]
+rev = "0d6d10698fac72c61f7094bfbe4b65f67330d84c"
+url = "https://github.com/nsiccha/NodeJS.jl.git"
+
+[sources.PrecompileTools]
+rev = "e1198b45970f68eb507df5088696ce49684c7eff"
+url = "https://github.com/nsiccha/PrecompileTools.jl.git"
+
+[compat]
+AlgebraOfVega = "0.2.104"
+DocsFits = "0.1.4"
+Documenter = "1.20"
+DocumenterVitepress = "0.3.14"
+MCMCDiagnosticTools = "0.3.20"
+NodeJS = "2.0.2"
+PrecompileTools = "1.4"
+julia = "1.10"

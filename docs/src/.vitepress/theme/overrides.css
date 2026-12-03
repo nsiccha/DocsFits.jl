@@ -1,2 +1,26 @@
 /* Override default DocumenterVitepress styles here.
    This file is loaded after style.css, so rules here take precedence. */
+
+/* A fixed-size SVG must still fit the docs column at desktop-view widths. */
+.vp-doc .vega-figure,
+.vp-doc .vega-figure svg {
+  max-width: 100%;
+}
+
+.vp-doc .vega-figure svg {
+  height: auto;
+}
+
+/* Keep the summary's eight columns readable in the narrower docs column. */
+.vp-doc th,
+.vp-doc td {
+  padding: 8px;
+}
+
+.VPDocAsideOutline .outline-link {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.5;
+  padding-block: 4px;
+}

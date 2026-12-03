@@ -6,3 +6,4 @@ site/
 cache
 fits-cache/
 src/.vitepress/theme/docsfits-figure.ts
+src/.vitepress/vega-runtime.mts
