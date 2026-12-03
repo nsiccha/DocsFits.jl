@@ -69,7 +69,7 @@ test('raw fenced JSON reaches AoV unchanged with SVG and neutral boxplot options
   const f = fixture({ json: JSON.stringify(spec) })
   assert.deepEqual(plain(f.embeds[0].spec), spec)
   assert.deepEqual(plain(f.embeds[0].options), { renderer: 'svg', actions: false,
-    config: { boxplot: { median: { color: 'currentColor' }, rule: { color: 'currentColor' }, ticks: { color: 'currentColor' } } } })
+    config: { boxplot: { median: { color: 'currentColor' }, rule: { color: 'currentColor' }, ticks: { fill: 'currentColor' } } } })
   assert.equal(f.wrapper.isConnected, false)
   assert.equal(f.nodes[0].className, 'vega-figure')
   assert.equal(f.nodes[0].id, f.embeds[0].id)

@@ -39,7 +39,7 @@ function renderOne(wrapper: HTMLElement) {
     config: { boxplot: {
       median: { color: 'currentColor' },
       rule: { color: 'currentColor' },
-      ticks: { color: 'currentColor' },
+      ticks: { fill: 'currentColor' },
     } },
   })
 }
