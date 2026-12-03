@@ -9,7 +9,7 @@ hero:
   actions:
     - theme: brand
       text: How it works
-      link: "#how-it-works"
+      link: "#How-it-works"
     - theme: alt
       text: API
       link: /api
