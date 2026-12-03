@@ -25,14 +25,14 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Configure git for private repos
         run: git config --global url."https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/".insteadOf "https://github.com/"
-      - uses: julia-actions/setup-julia@v2
+      - uses: julia-actions/setup-julia@v3
         with:
           version: '1'
-      - uses: julia-actions/cache@v2
-      # The unregistered dependencies, cloned outside the checkout and developed in
+      - uses: julia-actions/cache@v3
+      # Source dependencies, cloned outside the checkout and developed in
       # one batch with the package (ci skill §5); every [sources] table in these
       # throwaway copies is stripped first (ci skill §5.1).
       - name: Install dependencies
@@ -48,7 +48,18 @@ jobs:
           julia --project=docs -e '
             import TOML
             deps = joinpath(ENV["RUNNER_TEMP"], "ci-deps")
-            clones = [joinpath(deps, name) for name in ("Treebars.jl", "HTMX.jl", "HTMXObjects.jl", "DynamicObjects.jl", "AlgebraOfVega.jl")]
+            source = TOML.parsefile("Project.toml")["sources"]["PrecompileTools"]
+            pct = joinpath(deps, "PrecompileTools.jl")
+            run(`git clone -q $(source["url"]) $pct`)
+            run(`git -C $pct checkout -q $(source["rev"])`)
+            docs_sources = TOML.parsefile("docs/Project.toml")["sources"]
+            for name in ("NodeJS", "DocumenterVitepress")
+              source = docs_sources[name]
+              target = joinpath(deps, name * ".jl")
+              run(`git clone -q $(source["url"]) $target`)
+              run(`git -C $target checkout -q $(source["rev"])`)
+            end
+            clones = [joinpath(deps, name) for name in ("NodeJS.jl", "DocumenterVitepress.jl", "PrecompileTools.jl", "Treebars.jl", "HTMX.jl", "HTMXObjects.jl", "DynamicObjects.jl", "AlgebraOfVega.jl")]
             for dir in [pwd(), joinpath(pwd(), "docs"), clones...]
               project = joinpath(dir, "Project.toml")
               spec = TOML.parsefile(project)

@@ -30,9 +30,13 @@ function renderOne(wrapper: HTMLElement) {
 
   const host = document.createElement('div')
   host.className = 'vega-figure'
-  do { host.id = `docsfits-figure-${++nextFigure}` } while (document.getElementById(host.id))
+  // AoV can add controls beside its plot. Keep those siblings inside one
+  // host so Vue hydration retains the surrounding Markdown nodes.
+  const plot = document.createElement('div')
+  do { plot.id = `docsfits-figure-${++nextFigure}` } while (document.getElementById(plot.id))
+  host.appendChild(plot)
   wrapper.replaceWith(host)
-  void AoV.embed(host.id, spec, {
+  void AoV.embed(plot.id, spec, {
     actions: false,
     renderer: 'svg',
     // Neutral boxplot strokes follow the host; authored spec colors still win.

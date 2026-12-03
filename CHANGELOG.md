@@ -5,6 +5,17 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.4
+
+- Release archives keep the stable `summary.sjl` member, while `pack` and
+  `unpack!` use DynamicObjects' public cache-path API for local storage. Existing
+  published summaries remain readable with DynamicObjects 0.5.54's new cache
+  filenames, without sampling again or replacing release assets.
+- Updated dependency floors, CI actions and the docs template, including the
+  published Julia 1.10-compatible PrecompileTools and bundled Node 26 repairs.
+- VitePress figures contain AoV's plot controls within the figure host, so
+  hydration preserves following content such as the fit receipt table.
+
 ## 0.1.3
 
 - VitePress figures delegate lifecycle and host theming to AlgebraOfVega

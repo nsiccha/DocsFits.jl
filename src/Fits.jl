@@ -154,7 +154,7 @@ end
 """
 The sampling side of a [`DocsFit`](@ref): its draws and the sampler's
 information, cached apart from the summary (under `cache/draws`), so that the
-summary's cache directory holds the summary alone and packs as it is.
+release asset carries only the summary entry.
 """
 @dynamicstruct struct FitRun
     fit
@@ -362,9 +362,10 @@ end
 """
     pack(fit; dir=joinpath(fit.store.cache, "packed")) -> PackedFit
 
-Pack the fit's cached summary entry as `<dir>/<key>.tar`: the fit's cache
-directory, which holds the summary alone. Fails when the fit has no cached
-summary (run it first: `fit.summary`).
+Pack the fit's cached summary entry as `<dir>/<key>.tar`, with the stable archive
+member `summary.sjl`. The local cache filename is supplied by DynamicObjects
+and is not part of the archive format. Fails when the fit has no cached summary
+(run it first: `fit.summary`).
 """
 function pack(fit::DocsFit; dir::AbstractString=joinpath(fit.store.cache, "packed"))
     @is_cached(fit.summary) || throw(ArgumentError(
@@ -374,7 +375,10 @@ function pack(fit::DocsFit; dir::AbstractString=joinpath(fit.store.cache, "packe
     path = joinpath(abspath(dir), asset_name(fit))
     partial = path * ".partial"
     ispath(partial) && rm(partial; recursive=true)
-    Tar.create(fit.__cache_path__, partial)
+    mktempdir(dir) do staging
+        cp(@cache_path(fit.summary), joinpath(staging, "summary.sjl"))
+        Tar.create(staging, partial)
+    end
     mv(partial, path; force=true)
     digest = bytes2hex(open(sha256, path))
     return PackedFit(fit.label, fit.key, path, asset_name(fit), digest, fit.store)
@@ -383,24 +387,22 @@ end
 """
     unpack!(fit, tarball)
 
-Unpack a packed summary into the fit's cache directory.
+Restore the archive's `summary.sjl` member at the summary's current cache path.
+Existing release assets remain readable when DynamicObjects changes its local
+cache filenames.
 """
 function unpack!(fit::DocsFit, tarball::AbstractString)
-    target = fit.__cache_path__
-    parent = dirname(rstrip(target, '/'))
+    target = @cache_path(fit.summary)
+    parent = dirname(target)
     mkpath(parent)
     staging = mktempdir(parent; prefix=".unpack-")
     try
-        Tar.extract(tarball, joinpath(staging, "entry"))
-        mkpath(target)
-        for (root, _, files) in walkdir(joinpath(staging, "entry"))
-            relative = relpath(root, joinpath(staging, "entry"))
-            destination = relative == "." ? target : joinpath(target, relative)
-            mkpath(destination)
-            for file in files
-                mv(joinpath(root, file), joinpath(destination, file); force=true)
-            end
-        end
+        entry = joinpath(staging, "entry")
+        Tar.extract(tarball, entry)
+        summary = joinpath(entry, "summary.sjl")
+        readdir(entry) == ["summary.sjl"] && isfile(summary) && !islink(summary) ||
+            throw(ArgumentError("a packed docs fit must contain only the file summary.sjl"))
+        mv(summary, target; force=true)
     finally
         rm(staging; recursive=true, force=true)
     end
