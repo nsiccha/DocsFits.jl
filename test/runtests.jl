@@ -269,5 +269,6 @@ end
     # The command block targets a POSIX host; the fixture supplies executable
     # shell stand-ins for ssh/gh/curl, with no network or publication.
     Sys.isunix() && include("upload_command.jl")
+    include("pages.jl")
     include("changelog.jl")
 end

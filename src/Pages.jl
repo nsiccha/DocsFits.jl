@@ -23,19 +23,21 @@ column under its own name); `select` keeps the rows it returns `true` for.
 Floating-point cells are rounded to `sigdigits` significant digits.
 """
 function results_table(table; columns=nothing, select=row -> true, sigdigits::Integer=4)
-    rows = Tables.rowtable(table)
-    names = Tables.columnnames(Tables.columns(table))
+    # A row source may be consumable only once. Reuse its columns for both
+    # schema inspection and row rendering; native column tables need no copy.
+    table_columns = Tables.columns(table)
+    names = Tables.columnnames(table_columns)
     columns = isnothing(columns) ? [name => string(name) for name in names] : columns
     for (column, _) in columns
         column in names || throw(ArgumentError(
             "the table has no column `$column`; it has $(join(map(string, names), ", "))"))
     end
-    kept = filter(select, rows)
-    isempty(kept) && throw(ArgumentError("no rows selected"))
     cells = [[String(heading) for (_, heading) in columns]]
-    for row in kept
+    for row in Tables.namedtupleiterator(table_columns)
+        select(row) || continue
         push!(cells, [cell_text(getproperty(row, column); sigdigits) for (column, _) in columns])
     end
+    length(cells) > 1 || throw(ArgumentError("no rows selected"))
     return markdown_table(cells, fill(:l, length(columns)))
 end
 
@@ -65,20 +67,21 @@ interval, R-hat, bulk and tail ESS. The table has the columns
 `$(join(QUANTITY_COLUMNS, ", "))` (`q025` and `q975` bound the 95 % interval).
 """
 function quantity_table(table; select=row -> true, sigdigits::Integer=4)
-    names = Tables.columnnames(Tables.columns(table))
+    table_columns = Tables.columns(table)
+    names = Tables.columnnames(table_columns)
     missing_columns = setdiff(QUANTITY_COLUMNS, names)
     isempty(missing_columns) || throw(ArgumentError(
         "a quantity table needs the columns $(join(QUANTITY_COLUMNS, ", ")); this one lacks " *
         join(missing_columns, ", ")))
-    kept = filter(select, Tables.rowtable(table))
-    isempty(kept) && throw(ArgumentError("no rows selected"))
     cells = [["quantity", "unit", "", "median", "95 % interval", "R-hat", "bulk ESS", "tail ESS"]]
-    for row in kept
+    for row in Tables.namedtupleiterator(table_columns)
+        select(row) || continue
         interval = string("[", cell_text(row.q025; sigdigits), ",\u00a0", cell_text(row.q975; sigdigits), "]")   # one line: a no-break space
         push!(cells, [cell_text(row.quantity; sigdigits), cell_text(row.unit; sigdigits),
                       cell_text(row.description; sigdigits), cell_text(row.median; sigdigits), interval,
                       cell_text(row.rhat; sigdigits=4), ess_text(row.ess_bulk), ess_text(row.ess_tail)])
     end
+    length(cells) > 1 || throw(ArgumentError("no rows selected"))
     return markdown_table(cells, [:l, :l, :l, :r, :r, :r, :r, :r])
 end
 

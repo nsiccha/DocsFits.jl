@@ -5,6 +5,12 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.2
+
+- `results_table` and `quantity_table` read a Tables.jl source only once, so
+  one-pass row iterators render correctly with or without schema metadata.
+  Column selection, row filtering and numeric formatting are preserved.
+
 ## 0.1.1
 
 - A fit's key is the same on every Julia version from 1.10 on. DocsFits now
