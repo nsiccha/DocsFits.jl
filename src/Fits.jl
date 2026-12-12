@@ -115,8 +115,9 @@ Properties:
 
 - `key`: the content key, `canonical_hash` of the program, the data, the
   settings, the seed and the harness version. The packed summary is the release
-  asset named `<key>.tar`. Fitting a new key for the same label prunes prior
-  versions from the local cache, so returning to an earlier key may sample again.
+  asset named `<key>.tar`. Fitting a new key for the same label tries to remove
+  older local results. A fresh fit can reuse a saved summary or rebuild it
+  from saved draws and sampler information. Otherwise it samples again.
 - `draws`: the draws (coordinates × draws × chains), memory-mapped under
   `cache/draws`; local only.
 - `summary`: `(; key, tables, receipt)`, cached under `cache/summaries`: the

@@ -6,9 +6,11 @@ Cache model fits locally and publish their summaries for a package's documentati
 
 - **Local fitting reuses the current key.** `DocsFit` is a [DynamicObjects](https://github.com/nsiccha/DynamicObjects.jl)
   type whose `key` is the `canonical_hash` of the emitted program, the data, the
-  sampler settings, the seed and the harness version. For a given label, fitting
-  a new key prunes older cached summaries and draws. With fresh fits in the same
-  store, seeds 11 → 11 → 12 → 11 sample on the first, third and fourth reads.
+  sampler settings, the seed and the harness version. Fitting a new key for
+  the same label tries to remove older results. For example, start with an
+  empty cache and read fresh fits for seeds 11 → 11 → 12 → 11. The first and
+  third reads sample. The last read samples again unless the cache still holds
+  the seed 11 summary or both its draws and sampler information.
   The sampling is the package's own code, passed as a `Harness`.
 - **Its summary travels as a release asset.** `publish(fit)` packs the cached
   summary (the tables a page shows and a receipt) as `<key>.tar` and prints the

@@ -26,8 +26,10 @@ DocsFits keeps three things apart:
   [`DocsFit`](@ref DocsFits.Fits.DocsFit) is a DynamicObjects type whose `key`
   is the `canonical_hash` of the emitted program, the data, the sampler
   settings, the seed and the harness version. Prose edits leave the key alone.
-  Fitting a new key for the same label prunes older summaries and draws from
-  the local cache. Returning to an earlier seed can therefore run the fit again.
+  Fitting a new key for the same label tries to remove older local results.
+  Returning to an earlier seed can therefore run the fit again. If its summary
+  is gone but its draws and sampler information are both still cached, DocsFits
+  rebuilds the summary without sampling.
 - **The summary travels as a release asset.** After a local fit,
   [`publish`](@ref DocsFits.Fits.publish) packs the cached summary (the tables a
   page shows, the posterior predictive quantiles and a receipt, about 100 KB) as

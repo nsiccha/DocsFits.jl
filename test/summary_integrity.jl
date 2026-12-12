@@ -1,21 +1,47 @@
-@testset "local fitting reuses the current version for each label" begin
-    store = store_at(mktempdir())
-    calls = Int[]
-    keys = String[]
-    for seed in (11, 11, 12, 11)
+@testset "local fitting reuses the saved results for the requested seed" begin
+    function read_seed(store, seed, expected_calls)
         fit = toy_fit(store; seed)
         before = SAMPLER_CALLS[]
         summary = fit.summary
-        push!(calls, SAMPLER_CALLS[] - before)
-        push!(keys, summary.key)
-        @test Dict(summary.receipt)["seed"] == string(seed)
+        @test SAMPLER_CALLS[] - before == expected_calls
+        receipt = Dict(summary.receipt)
+        @test summary.key == fit.key == receipt["key"]
+        @test receipt["seed"] == string(seed)
         @test @is_cached(fit.summary)
         run = fit.fit_run
         @test @is_cached(run.draws)
         @test @is_cached(run.info)
+        return summary
     end
-    @test keys[1] == keys[2] == keys[4] != keys[3]
-    @test calls == [1, 0, 1, 1]
+
+    original = store_at(mktempdir())
+    seed11 = read_seed(original, 11, 1)
+
+    # Prune a copy so that no live memory mapping can hold its draw file open.
+    store = store_at(mktempdir())
+    cp(original.cache, store.cache)
+    @test read_seed(store, 11, 0) == seed11
+    seed12 = read_seed(store, 12, 1)
+    @test seed12.key != seed11.key
+    @test seed12.tables != seed11.tables
+    earlier = toy_fit(store; seed=11)
+    run = earlier.fit_run
+    @test !@is_cached(earlier.summary)
+    @test !@is_cached(run.draws)
+    @test !@is_cached(run.info)
+    @test read_seed(store, 11, 1).tables == seed11.tables
+
+    # A missing summary can also be rebuilt from a complete saved run.
+    for (removed, calls) in ((:none, 0), (:draws, 1), (:info, 1))
+        store = store_at(mktempdir())
+        cp(original.cache, store.cache)
+        fit = toy_fit(store; seed=11)
+        run = fit.fit_run
+        rm(@cache_path(fit.summary))
+        removed === :draws && rm(@cache_path(run.draws))
+        removed === :info && rm(@cache_path(run.info))
+        @test read_seed(store, 11, calls).tables == seed11.tables
+    end
 end
 
 # Isolated toy stores only. No sampler on the docs or publication paths,
