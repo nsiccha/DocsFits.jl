@@ -4,7 +4,7 @@ layout: home
 
 hero:
   name: "DocsFits.jl"
-  text: "Model fits for public docs, run once per content key"
+  text: "Cached model fits for public documentation"
   tagline: The summary a page shows travels as a GitHub release asset named by its key. A docs build fetches it and never samples.
   actions:
     - theme: brand
@@ -22,11 +22,12 @@ A page that shows a fitted model needs the fit's numbers, but a docs build must
 not sample, and the numbers are regenerable, so they are not committed either.
 DocsFits keeps three things apart:
 
-- **The fit runs once per content key**, on a machine that can sample. A
+- **Local fitting reuses the current key.** A
   [`DocsFit`](@ref DocsFits.Fits.DocsFit) is a DynamicObjects type whose `key`
   is the `canonical_hash` of the emitted program, the data, the sampler
-  settings, the seed and the harness version. The fit reruns exactly when one of
-  them changes: never on a prose edit, never on a schedule.
+  settings, the seed and the harness version. Prose edits leave the key alone.
+  Fitting a new key for the same label prunes older summaries and draws from
+  the local cache. Returning to an earlier seed can therefore run the fit again.
 - **The summary travels as a release asset.** After a local fit,
   [`publish`](@ref DocsFits.Fits.publish) packs the cached summary (the tables a
   page shows, the posterior predictive quantiles and a receipt, about 100 KB) as
@@ -37,8 +38,11 @@ DocsFits keeps three things apart:
   reads the summary from the local cache, else downloads `<key>.tar` from the
   release (a public repository needs no credential). A missing asset fails the
   build with a [`MissingFitError`](@ref DocsFits.Fits.MissingFitError) that names
-  the command running the fit. The guard is `@is_cached`: the docs side never
-  samples, and its harness carries no sampler at all.
+  the command running the fit. DocsFits reads the saved file directly and
+  checks the embedded key. An unreadable or mismatched summary fails the build
+  without sampling. Once the release has a valid asset, use
+  [`DocsFits.fetch!(fit)`](@ref DocsFits.Fits.fetch!) to repair a bad local copy.
+  Only load Julia serialized summaries from trusted sources.
 
 Page helpers render the summary at build time: [`quantity_table`](@ref DocsFits.Pages.quantity_table)
 (quantity, unit, median, 95 % interval, R-hat, bulk and tail ESS),
@@ -84,7 +88,7 @@ harness = Harness(HARNESS_VERSION; sample=my_sampler, summarize=my_summary,
 
 ```julia
 fit = warfarin_pk(harness)
-fit.summary                       # samples once; cached under STORE.cache from then on
+fit.summary                       # reuses the cached result or runs the fit
 publish(fit; host="compute-host") # packs <key>.tar and prints its upload block
 ```
 
