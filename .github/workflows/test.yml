@@ -57,6 +57,8 @@ jobs:
             using Pkg
             Pkg.develop([PackageSpec(path=pwd()); [PackageSpec(path=clone) for clone in clones]])
             Pkg.instantiate()'
+          # The README installation test needs the package's original [sources].
+          git restore --worktree -- Project.toml
       - name: Run tests
         run: julia --project=test test/runtests.jl
       - uses: actions/setup-node@v7
