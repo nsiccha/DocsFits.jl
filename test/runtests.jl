@@ -1,5 +1,5 @@
-using Test, Markdown, Sockets, Tar
-using DynamicObjects: @is_cached, PropertyComputationError, unwrap_error
+using Test, Markdown, Sockets, Tar, Serialization, TOML
+using DynamicObjects: @is_cached, @cache_path, PropertyComputationError, unwrap_error
 using AlgebraOfVega
 import Documenter
 include(joinpath(@__DIR__, "toy.jl"))
@@ -8,6 +8,7 @@ include(joinpath(@__DIR__, "toy.jl"))
 function serve(dir)
     server = Sockets.listen(Sockets.localhost, 0)
     port = Int(Sockets.getsockname(server)[2])
+    requests = String[]
     @async while isopen(server)
         socket = try
             accept(server)
@@ -18,6 +19,7 @@ function serve(dir)
             request = readline(socket)
             while !isempty(readline(socket)) end
             target = split(request)[2]
+            push!(requests, target)
             path = joinpath(dir, basename(target))
             if startswith(target, "/docs-fits/") && isfile(path)
                 body = read(path)
@@ -30,7 +32,7 @@ function serve(dir)
             close(socket)
         end
     end
-    return (; server, url="http://127.0.0.1:$port/docs-fits")
+    return (; server, url="http://127.0.0.1:$port/docs-fits", requests)
 end
 
 "How many interpolated Julia values Documenter finds in `md` (a table cell that is not inline content shows up as one per character)."
@@ -55,6 +57,19 @@ end
 
 @testset "DocsFits" begin
     work = mktempdir()
+
+    @testset "Julia 1.10 installation names the project sources" begin
+        readme = read(joinpath(pkgdir(DocsFits), "README.md"), String)
+        install = last(split(readme, "## Installation"))
+        sources = TOML.parsefile(joinpath(pkgdir(DocsFits), "Project.toml"))["sources"]
+        for name in ("PrecompileTools", "DynamicObjects")
+            source = sources[name]
+            spec = "PackageSpec(url=$(repr(source["url"])), rev=$(repr(source["rev"])))"
+            @test occursin(spec, replace(install, r"\s+" => " "))
+        end
+    end
+
+    include("summary_integrity.jl")
 
     @testset "key" begin
         store = store_at(joinpath(work, "keys"))

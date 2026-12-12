@@ -2,19 +2,24 @@
 
 [![Dev Docs](https://img.shields.io/badge/docs-dev-blue.svg)](https://nsiccha.github.io/DocsFits.jl/dev/)
 
-Model fits for a package's public documentation, run once per content key.
+Cache model fits locally and publish their summaries for a package's documentation.
 
-- **A fit runs once per key.** `DocsFit` is a [DynamicObjects](https://github.com/nsiccha/DynamicObjects.jl)
+- **Local fitting reuses the current key.** `DocsFit` is a [DynamicObjects](https://github.com/nsiccha/DynamicObjects.jl)
   type whose `key` is the `canonical_hash` of the emitted program, the data, the
-  sampler settings, the seed and the harness version: it reruns exactly when one
-  of them changes. The sampling is the package's own code, passed as a `Harness`.
+  sampler settings, the seed and the harness version. For a given label, fitting
+  a new key prunes older cached summaries and draws. With fresh fits in the same
+  store, seeds 11 → 11 → 12 → 11 sample on the first, third and fourth reads.
+  The sampling is the package's own code, passed as a `Harness`.
 - **Its summary travels as a release asset.** `publish(fit)` packs the cached
   summary (the tables a page shows and a receipt) as `<key>.tar` and prints the
   bash block that uploads it to the package's `docs-fits` GitHub release. Draws
   stay local; nothing regenerable is committed.
 - **A docs build fetches by key and never samples.** `docs_summary(fit)` reads the
-  local cache or downloads `<key>.tar` from the release; a missing asset fails
-  the build with the command that runs the fit.
+  local cache or downloads `<key>.tar` from the release. A missing asset fails
+  the build with the command that runs the fit. A damaged or mismatched summary
+  fails validation. After correcting the release, use `DocsFits.fetch!(fit)` to
+  replace a bad local entry. Only load trusted archives, which contain Julia
+  serialized data.
 - **Pages render the summary at build time:** `quantity_table` (median, 95 %
   interval, R-hat, bulk and tail ESS), `receipt_table`, `results_table`, and
   `fit_figure`, which draws an [AlgebraOfVega](https://github.com/nsiccha/AlgebraOfVega.jl)
@@ -29,7 +34,7 @@ harness = Harness(1; sample=my_sampler, summarize=my_summary)
 fit = DocsFit("my model"; program=stan_code, data, settings=(; n_chains=4, n_draws=1000),
               seed=1, harness, store, command="julia --project=docs docs/fits.jl")
 
-fit.summary          # samples once, cached from then on
+fit.summary          # reuses the cached result or runs the fit
 publish(fit)         # packs <key>.tar and prints its upload block
 
 # in docs/make.jl, with the same fit built from Harness(1):
@@ -83,9 +88,15 @@ flow, the page helpers and the current constraints.
 
 ## Installation
 
+On Julia 1.10, include the Julia 1.10-compatible PrecompileTools fork in
+the same call so Pkg can resolve all dependencies together.
+
 ```julia
 using Pkg
-Pkg.add([PackageSpec(url="https://github.com/nsiccha/Treebars.jl"),
+Pkg.add([PackageSpec(url="https://github.com/nsiccha/PrecompileTools.jl.git",
+                     rev="e1198b45970f68eb507df5088696ce49684c7eff"),
+         PackageSpec(url="https://github.com/nsiccha/Treebars.jl"),
          PackageSpec(url="https://github.com/nsiccha/DynamicObjects.jl", rev="pre-inference"),
          PackageSpec(url="https://github.com/nsiccha/DocsFits.jl")])
+using DocsFits
 ```

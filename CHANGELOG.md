@@ -5,6 +5,16 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.5
+
+- `docs_summary` reads the saved summary without sampling, even if the file
+  is damaged and a sampler is available. `pack` and `unpack!` validate the
+  staged summary and key before replacing an archive or cache entry.
+- `unpack!` again accepts the single hashed summary file written by 0.1.3.
+  New archives still contain only `summary.sjl`.
+- The installation example supplies the PrecompileTools fork for Julia 1.10.
+  The fitting guide explains when changing a key prunes earlier local results.
+
 ## 0.1.4
 
 - Release archives keep the stable `summary.sjl` member, while `pack` and

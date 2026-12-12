@@ -2,10 +2,9 @@
     DocsFits
 
 Shared infrastructure for the model fits a package's public documentation
-shows. A fit runs once per content key on a machine that can sample; its
-summary (the tables a page shows and a receipt) travels as an asset of the
-package's `docs-fits` GitHub release, named by that key; a docs build fetches it
-by key and never samples.
+shows. A machine that can sample caches the fit locally. Its summary (the
+tables a page shows and a receipt) travels as an asset of the package's
+`docs-fits` GitHub release. A docs build fetches it by key and never samples.
 
 - [`DocsFits.Fits`](@ref): the fit adapter (`DocsFit`, `FitStore`, `Harness`, the
   transport). It stands on its own.

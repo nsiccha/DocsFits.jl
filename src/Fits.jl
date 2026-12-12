@@ -1,7 +1,7 @@
 """
-The docs-fit adapter: a fit a documentation page shows runs once per content
-key on a machine that can sample, its summary travels as an asset of a GitHub
-release named by that key, and a docs build fetches it by key and never samples.
+The docs-fit adapter caches a fit on a machine that can sample. Its summary
+travels as a GitHub release asset named by the content key. A docs build
+fetches it by key and never samples.
 
 The module stands on its own (DynamicObjects, Tables and the standard library);
 the page helpers in [`DocsFits.Pages`](@ref) only read what it returns.
@@ -12,6 +12,7 @@ using DynamicObjects
 using Dates: Dates, now
 using Downloads: Downloads
 using SHA: sha256
+using Serialization: deserialize
 using Tar: Tar
 import Tables
 
@@ -64,8 +65,7 @@ end
 A package's sampling code, behind the fits it runs.
 
 - `version`: an integer the package bumps whenever `sample` or `summarize`
-  changes what it computes. It is part of every fit's key, so a bump reruns
-  each fit once.
+  changes what it computes. A bump changes every fit's key.
 - `sample(fit)`: runs the sampler and returns a `NamedTuple` whose `draws` is an
   array of reals, coordinates × draws × chains. Every other field (seconds,
   divergent transitions, omitted chains, ...) is recorded in the receipt.
@@ -114,9 +114,9 @@ One fit a documentation page shows.
 Properties:
 
 - `key`: the content key, `canonical_hash` of the program, the data, the
-  settings, the seed and the harness version. The fit reruns exactly when one
-  of them changes, and its packed summary is the release asset named
-  `<key>.tar`.
+  settings, the seed and the harness version. The packed summary is the release
+  asset named `<key>.tar`. Fitting a new key for the same label prunes prior
+  versions from the local cache, so returning to an earlier key may sample again.
 - `draws`: the draws (coordinates × draws × chains), memory-mapped under
   `cache/draws`; local only.
 - `summary`: `(; key, tables, receipt)`, cached under `cache/summaries`: the
@@ -241,23 +241,58 @@ settings_text(settings) = string(settings)
 
 # ---- reading a summary in a docs build ------------------------------------------
 
+# Like DynamicObjects' serial cache, this format requires a trusted producer.
+# Read one complete value directly. A property read can return a memoized value
+# or recover from a failed disk read by running the sampler.
+function read_summary(fit, path; source=path)
+    invalid(reason) = throw(ArgumentError(
+        "invalid summary for docs fit `$(fit.label)` (key $(fit.key)) from $source: $reason. " *
+        "Restore a valid release asset with DocsFits.fetch!(fit) or rerun $(fit.command) in a clean cache."))
+    isfile(path) && !islink(path) || invalid("expected a regular file")
+    summary = try
+        open(path) do io
+            # Julia's serialized file header starts with the tag 0x37 and "JL".
+            read(io, 3) == b"7JL" || error("missing Julia serialization header")
+            seekstart(io)
+            value = deserialize(io)
+            eof(io) || error("unexpected bytes after the summary")
+            value
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        invalid("could not read the saved summary ($(sprint(showerror, err)))")
+    end
+    summary isa NamedTuple{(:key, :tables, :receipt)} &&
+        summary.key isa String && summary.tables isa NamedTuple &&
+        summary.receipt isa Vector{Pair{String,String}} ||
+        invalid("expected a key, named tables and a receipt")
+    summary.key == fit.key || invalid("the saved key is $(summary.key)")
+    !isempty(summary.receipt) && first(summary.receipt) == ("key" => fit.key) ||
+        invalid("the receipt does not identify this key")
+    for (name, table) in pairs(summary.tables)
+        table isa NamedTuple && all(column -> column isa AbstractVector, table) ||
+            invalid("table $name must contain named columns")
+        isempty(table) || all(column -> length(column) == length(first(table)), table) ||
+            invalid("table $name has columns of different lengths")
+    end
+    return summary
+end
+
 """
     docs_summary(fit::DocsFit) -> (; key, tables, receipt)
 
 The fit's summary for a docs build: from the local cache, else fetched from the
 release by key ([`fetch!`](@ref)). Never samples: a summary that is neither
 cached nor in the release fails with a [`MissingFitError`](@ref) naming the
-command that runs the fit.
+command that runs the fit. An unreadable or mismatched summary fails the build
+without running the sampler, even when the harness has one.
 """
 function docs_summary(fit::DocsFit)
-    @is_cached(fit.summary) || fetch!(fit)
-    @is_cached(fit.summary) || error(
-        "the release asset $(asset_url(fit)) unpacked into $(fit.__cache_path__), yet the docs fit " *
-        "`$(fit.label)` still has no cached summary there: the asset is not a summary of this fit")
-    summary = fit.summary
-    summary.key == fit.key || error(
-        "the cached summary of the docs fit `$(fit.label)` records key $(summary.key), " *
-        "but the fit's key is $(fit.key)")
+    path = @cache_path(fit.summary)
+    summary = (ispath(path) || islink(path)) ? read_summary(fit, path) : fetch_summary!(fit)
+    # A direct read bypasses the @versioned property's usual cleanup. Keep
+    # the same policy, but only after a new summary has passed validation.
+    DynamicObjects._prune_stale_versions!(fit)
     return summary
 end
 
@@ -325,8 +360,13 @@ the local cache. A missing asset (404) throws a [`MissingFitError`](@ref) that
 names the command running the fit; any other failure throws as well.
 """
 function fetch!(fit::DocsFit)
+    fetch_summary!(fit)
+    return fit
+end
+
+function fetch_summary!(fit)
     url = asset_url(fit)
-    mktempdir() do dir
+    return mktempdir() do dir
         path = joinpath(dir, asset_name(fit))
         response = Downloads.request(url; output=path, throw=false)
         response isa Downloads.RequestError && error(
@@ -334,9 +374,8 @@ function fetch!(fit::DocsFit)
         response.status == 404 && throw(MissingFitError(fit.label, fit.key, url, fit.command))
         response.status == 200 || error(
             "could not download the summary of the docs fit `$(fit.label)`: $url answered HTTP $(response.status)")
-        unpack!(fit, path)
+        unpack_summary!(fit, path; source=url)
     end
-    return fit
 end
 
 """
@@ -364,49 +403,61 @@ end
 
 Pack the fit's cached summary entry as `<dir>/<key>.tar`, with the stable archive
 member `summary.sjl`. The local cache filename is supplied by DynamicObjects
-and is not part of the archive format. Fails when the fit has no cached summary
-(run it first: `fit.summary`).
+and is not part of the archive format. Checks the saved summary and its key
+before replacing the archive. If the cache is empty, run `fit.summary` first.
 """
 function pack(fit::DocsFit; dir::AbstractString=joinpath(fit.store.cache, "packed"))
-    @is_cached(fit.summary) || throw(ArgumentError(
+    source = @cache_path(fit.summary)
+    isfile(source) || throw(ArgumentError(
         "the docs fit `$(fit.label)` has no cached summary to pack; run it first (`fit.summary`)"))
-    fit.summary.key == fit.key || error("the cached summary of `$(fit.label)` records another key")
     mkpath(dir)
     path = joinpath(abspath(dir), asset_name(fit))
-    partial = path * ".partial"
-    ispath(partial) && rm(partial; recursive=true)
-    mktempdir(dir) do staging
-        cp(@cache_path(fit.summary), joinpath(staging, "summary.sjl"))
-        Tar.create(staging, partial)
+    digest = mktempdir(dir) do staging
+        entry = mkdir(joinpath(staging, "entry"))
+        summary = joinpath(entry, "summary.sjl")
+        cp(source, summary)
+        read_summary(fit, summary; source)
+        archive = Tar.create(entry, joinpath(staging, asset_name(fit)))
+        checksum = bytes2hex(open(sha256, archive))
+        Base.Filesystem.rename(archive, path)
+        checksum
     end
-    mv(partial, path; force=true)
-    digest = bytes2hex(open(sha256, path))
     return PackedFit(fit.label, fit.key, path, asset_name(fit), digest, fit.store)
 end
+
+# DocsFits 0.1.3 archived the cache directory. This is the single property
+# filename it wrote with DynamicObjects' k2 layout, independent of the fit.
+const LEGACY_SUMMARY = "k2_summary_a728acab4062e341c61beb8c2cef59e297284593_88dbfcc79ef1013a8da38f40d2590c2399ee42db.sjl"
 
 """
     unpack!(fit, tarball)
 
-Restore the archive's `summary.sjl` member at the summary's current cache path.
-Existing release assets remain readable when DynamicObjects changes its local
-cache filenames.
+Restore a trusted archive's single regular `summary.sjl` file or its 0.1.3
+hashed equivalent. Check the saved key before replacing the local file.
 """
 function unpack!(fit::DocsFit, tarball::AbstractString)
-    target = @cache_path(fit.summary)
-    parent = dirname(target)
-    mkpath(parent)
-    staging = mktempdir(parent; prefix=".unpack-")
-    try
-        entry = joinpath(staging, "entry")
-        Tar.extract(tarball, entry)
-        summary = joinpath(entry, "summary.sjl")
-        readdir(entry) == ["summary.sjl"] && isfile(summary) && !islink(summary) ||
-            throw(ArgumentError("a packed docs fit must contain only the file summary.sjl"))
-        mv(summary, target; force=true)
-    finally
-        rm(staging; recursive=true, force=true)
-    end
+    unpack_summary!(fit, tarball)
     return fit
+end
+
+function unpack_summary!(fit, tarball; source=tarball)
+    target = @cache_path(fit.summary)
+    return mktempdir(mkpath(dirname(target))) do staging
+        # Inspect headers as they arrive. Directory listings lose duplicates
+        # and cannot distinguish an extracted hard link from a regular file.
+        member = nothing
+        Tar.extract(tarball, staging) do header
+            isnothing(member) && header.type == :file && header.path in ("summary.sjl", LEGACY_SUMMARY) ||
+                throw(ArgumentError("a packed docs fit must contain just one regular summary file"))
+            member = header.path
+            true
+        end
+        isnothing(member) && throw(ArgumentError("the packed docs fit contains no summary"))
+        path = joinpath(staging, member)
+        summary = read_summary(fit, path; source)
+        Base.Filesystem.rename(path, target)
+        summary
+    end
 end
 
 shell_quote(text::AbstractString) = "'" * replace(text, "'" => "'\\''") * "'"
