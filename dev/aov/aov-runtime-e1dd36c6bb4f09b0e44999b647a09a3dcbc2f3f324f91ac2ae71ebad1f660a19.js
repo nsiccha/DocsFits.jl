@@ -1,4 +1,10 @@
 window.AoV = window.AoV || {
+    // Literal table keys and Vega-Lite access paths are different spellings.
+    // Picker inputs and AoV metadata keep table keys; encodings use paths.
+    _fieldRef: function(name) { return String(name).replace(/[\\.[\]'\"]/g, '\\$&'); },
+    _fieldName: function(field) {
+        return typeof field === 'string' ? field.replace(/\\([\\.[\]'\"])/g, '$1') : field;
+    },
     views: {},
     _pending: {},
     _signals: {},
@@ -25,6 +31,9 @@ window.AoV = window.AoV || {
     // the re-embed that applies a changed one (see refreshTheme).
     _themeKeys: {},
     _reembeds: {},
+    // Per plot, a function that builds the spec and embed options of its
+    // shown drawing in the colours of a given element (see _lightImageURL).
+    _redraws: {},
     // Work in progress, not plot state: like _inFlight, a job outlives
     // dispose until its embed settles, so a replacement cannot overlap it.
     // One active render and at most one (newest) requested render per id.
@@ -69,16 +78,30 @@ window.AoV = window.AoV || {
     // waiting for the swap to end to take that plot's drawing over (see
     // _adoptAfterSwap).
     _adopting: {},
+    // A fitted plot's top and bottom symbol legends, keyed by the scales
+    // each shows: the entries last drawn, so every embed lays each out in
+    // as many columns as fit its budget (see _fitLegends).
+    _legendFits: {},
+    // The layouts a fitted plot that overflowed its frame switched to, each
+    // with the widest budget it was needed at (see _applyFitRemedy).
+    _fitRemedies: {},
+    // A `DataAspect()` plot's ratio of its x span to its y span, as last
+    // drawn (see _fitAspect).
+    _dataAspects: {},
+    // The readable plot (panel) width a fitted plot's texts in the
+    // categories of its horizontal band scales need, once measured wider
+    // than their categories (see _fitBandTexts).
+    _bandFloors: {},
 
     // Every map keyed by plot id; dispose() clears each. A new per-plot
     // map belongs in this list.
     _perPlotState: ['views', '_results', '_els', '_embedTok', '_gens', '_pending',
         '_signals', '_liveRows', '_specRows', '_origSpecs', '_droppedLegends',
         '_embedOpts', '_observers', '_computedWidths', '_corrections', '_correctedRegime',
-        '_cur', '_pickers', '_mappings', '_themeKeys', '_reembeds', '_frames',
+        '_cur', '_pickers', '_mappings', '_themeKeys', '_reembeds', '_redraws', '_frames',
         '_highlights', '_hovers', '_touches', '_unmeasured', '_ribbonViews', '_scrollFrames',
         '_mapZooms', '_mapPinches', '_readouts', '_refPending', '_adopting', '_legendZooms', '_intervalsHidden',
-        '_keyedShown'],
+        '_keyedShown', '_legendFits', '_fitRemedies', '_dataAspects', '_bandFloors'],
 
     // Whether the runtime sizes this spec to its container: Julia's
     // `_embed_spec` marks a responsive layered/faceted/per-column spec with
@@ -119,10 +142,17 @@ window.AoV = window.AoV || {
     // How many distinct values `field` takes in `rows` (0 without rows).
     _distinctCount: function(rows, field) {
         if (!Array.isArray(rows) || !field) return 0;
+        field = this._fieldName(field);
         var seen = {};
         rows.forEach(function(r) { if (r && r[field] !== undefined) seen[r[field]] = true; });
         return Object.keys(seen).length;
     },
+
+    // Vega-Lite's default plot width (`config.view.continuousWidth`): what an
+    // automatic facet wrap counts per container-sized panel (_wrapColumns),
+    // and the narrowest a plot is drawn beside legends that could move above
+    // it (_fitCorrection).
+    _PLOT_WIDTH_DEFAULT: 200,
 
     // Panels per row for an auto-wrapped facet in `budget` px: each panel at its
     // authored width, or Vega-Lite's 200px default for a container-sized plot
@@ -133,18 +163,77 @@ window.AoV = window.AoV || {
     // paint that still overshoots drops columns until it fits or reaches
     // one column (_fitCorrection). A per-panel-Y wrap (`concat`) counts its
     // panels, and every panel draws its own y axis, so each takes the ~40px.
+    // A reflowed panel row (_reflowed) never takes more columns than its
+    // author gave it (`_aov.maxColumns`).
     _wrapColumns: function(spec, budget, fit) {
         var wrap = this._isPanelWrap(spec);
         var n = wrap ? spec.concat.length : this._distinctCount(spec.data && spec.data.values, this._wrapField(spec));
         if (!n) return spec.columns;
         var panel = wrap ? spec.concat[0] : (spec.spec || spec);
-        var cell = (!fit && typeof panel.width === 'number') ? panel.width : 200;
+        var cell = (!fit && typeof panel.width === 'number') ? panel.width : this._PLOT_WIDTH_DEFAULT;
         var cfg = (spec.config && (wrap ? spec.config.concat : spec.config.facet)) || {};
         var sp = wrap && spec.spacing && typeof spec.spacing === 'object' ? spec.spacing.column : spec.spacing;
         var gap = typeof sp === 'number' ? sp : (typeof cfg.spacing === 'number' ? cfg.spacing : 20);
         var k = wrap ? Math.floor((budget + gap) / (cell + 40 + gap + 6)) :
             Math.floor((budget - 40 + gap) / (cell + gap + 6));
-        return Math.max(1, Math.min(n, k));
+        var most = spec._aov && spec._aov.maxColumns;
+        return Math.max(1, Math.min(n, most || n, k));
+    },
+
+    // A row of facet panels that keeps the columns its author gave it while
+    // they fit its frame, and otherwise reflows into fewer (snag
+    // facet-panels-do-c5e27bab, decision 011uy8g): a `col=` facet without
+    // `row=` (an operator's `facet.column`, or a unit's `encoding.column`),
+    // and a `layout=` wrap whose count the author fixed (`wrapped(cols=N)`,
+    // `config(columns=N)`; operator, encoding or per-panel-Y `concat`).
+    // Returns the most columns it keeps (`n`) and, for a `col=` row, its
+    // column channel; null for any other spec. An automatic wrap re-wraps
+    // anyway (_autoColumns); a grid with rows cannot give up columns without
+    // scrambling them, and neither can a per-column-Y `hconcat` (its rows
+    // align across the children). Without inline rows the panels cannot be
+    // counted, and the row stays as written.
+    _reflowRow: function(spec) {
+        if (!spec || typeof spec !== 'object' || this._autoColumns(spec)) return null;
+        var f = spec.facet, enc = spec.encoding, col = null;
+        if (this._isPanelWrap(spec)) {
+            return spec.columns > 1 && spec.concat.length > 1 ? {n: spec.columns} : null;
+        } else if (f && spec.spec) {
+            if (f.column && !f.row && !f.field) col = f.column;
+            else if (!f.field) return null;
+        } else if (enc && !f && !spec.spec && !spec.layer) {
+            if (enc.column && !enc.row && !enc.facet) col = enc.column;
+            else if (!enc.facet) return null;
+        } else {
+            return null;
+        }
+        var n = this._distinctCount(spec.data && spec.data.values, col ? col.field : this._wrapField(spec));
+        if (n < 2) return null;
+        if (col) return {n: n, column: col};
+        return typeof spec.columns === 'number' && spec.columns > 1 ? {n: spec.columns} : null;
+    },
+
+    // A reflowing panel row (_reflowRow) as the wrap facet `layout=` +
+    // `wrapped(cols=N)` lowers to, with the count left to the browser like an
+    // automatic wrap's (_wrapColumns) but never above N. A `col=` row's
+    // column channel, header and all, becomes the wrap channel, and every
+    // panel draws its own x axis as a `layout=` facet's do
+    // (`_apply_wrap_default!`): the panels above a short last row have none
+    // otherwise. An authored panel width stays.
+    _reflowed: function(spec, row) {
+        var out = Object.assign({}, spec);
+        if (row.column) {
+            if (spec.facet) {
+                out.facet = row.column;
+            } else {
+                out.encoding = Object.assign({}, spec.encoding, {facet: row.column});
+                delete out.encoding.column;
+            }
+            out.columns = row.n;
+            out.resolve = Object.assign({}, spec.resolve);
+            out.resolve.axis = Object.assign({x: 'independent'}, out.resolve.axis);
+        }
+        out._aov = Object.assign({}, spec._aov, {autoColumns: true, maxColumns: row.n});
+        return out;
     },
 
     // The width a JS-sized plot is laid out in: what its container offers,
@@ -174,11 +263,25 @@ window.AoV = window.AoV || {
         return offered;
     },
 
+    // The width a container-sized plot is drawn at while its container
+    // offers none: the fallback `_embed_spec` writes for a layered or faceted
+    // plot. A single view's `width: "container"` gives way to it too (with
+    // the padded autosize the measured width gets), since Vega-Lite would
+    // warn `Width "container" only works well with autosize "fit" or
+    // "fit-x"` and draw the plot 0px wide (snag embedded-a-singl-467c87d4).
+    // Only the drawn spec changes: the plot stays container-sized, so it
+    // re-sizes once its container offers a width (_measurableAgain).
+    _FALLBACK_WIDTH: 400,
+    _withFallbackWidth: function(spec) {
+        if (!spec || spec.width !== 'container') return spec;
+        return Object.assign({}, spec, {width: this._FALLBACK_WIDTH, autosize: Object.assign({},
+            typeof spec.autosize === 'object' ? spec.autosize : {}, {type: 'pad'})});
+    },
+
     // A container-sized plot embedded while its container offered no width
-    // rendered at its fallback width (layered/faceted) or 0px wide (a single
-    // view: Vega-Lite reads `width: "container"` again only on a window
-    // resize). Whatever lays the container out again — a tab panel shown on
-    // load or by a click, a <details> opened — the plot re-sizes at once:
+    // rendered at its fallback width (_withFallbackWidth). Whatever lays the
+    // container out again — a tab panel shown on load or by a click, a
+    // <details> opened — the plot re-sizes at once:
     // that is no drag-resize to coalesce, and the container may come back at
     // the width last seen before it was hidden. Measured as
     // _applyResponsiveWidth measures, so a container that still offers no
@@ -189,6 +292,17 @@ window.AoV = window.AoV || {
         if (!offered || offered < 50) return false;
         delete this._unmeasured[id];
         return true;
+    },
+
+    // Marks a fitted plot whose drawing is not laid out (a `display: none`
+    // ancestor: hidden sibling div, closed `<details>`, inactive tab) as
+    // unmeasured, clearing its stale sizing record so `_measurableAgain`
+    // re-sizes it afresh once its container is shown.
+    _deferUnmeasured: function(id) {
+        if (this._computedWidths) delete this._computedWidths[id];
+        if (this._corrections) delete this._corrections[id];
+        if (this._correctedRegime) delete this._correctedRegime[id];
+        this._unmeasured[id] = true;
     },
 
     // `budget` pins the sizing budget instead of measuring the container: the
@@ -203,21 +317,39 @@ window.AoV = window.AoV || {
             if (self._computedWidths) delete self._computedWidths[id];
             return spec;
         };
-        var fit = this._fitSized(spec), wrap = this._autoColumns(spec);
-        if (!fit && !wrap) return unsized();
+        var fit = this._fitSized(spec), row = this._reflowRow(spec);
+        var ratio = this._aspectRatio(id, spec);
+        // A plot drawn at its authored width as written: no sizing record.
+        var asWritten = !fit && !this._autoColumns(spec);
+        if (asWritten && !row) return this._withAspect(unsized(), ratio);
         var el = this._elOf(id);
-        if (!el) return unsized();
+        if (!el) return asWritten ? this._withAspect(unsized(), ratio) : unsized();
         var containerWidth = budget;
-        if (containerWidth === undefined) {
+        if (containerWidth === undefined || !el.parentElement || !el.parentElement.clientWidth) {
             containerWidth = this._sizingBudget(el, spec);
             if (containerWidth === null) {
                 self._unmeasured[id] = true;
-                return unsized();
+                return asWritten ? this._withAspect(unsized(), ratio) : this._withFallbackWidth(unsized());
             }
             delete self._unmeasured[id];
         }
+        // A panel row that did not fit this budget, or a wider one, even with
+        // its panels at the readable minimum reflows (_applyFitRemedy).
+        if (row && this._remedyFor(id, 'reflow', containerWidth)) spec = this._reflowed(spec, row);
+        var wrap = this._autoColumns(spec);
+        if (!fit && !wrap) {
+            // Authored panel widths in their authored row: drawn as written,
+            // and measured once drawn, so a row wider than its frame can
+            // reflow (_fitCorrection).
+            self._computedWidths = self._computedWidths || {};
+            self._computedWidths[id] = {kind: 'row', budget: containerWidth, regime: containerWidth + '|row'};
+            return this._withAspect(spec, ratio);
+        }
         var padding = 30; // approximate VL padding
-        var minCell = 100; // readable-minimum panel width; narrower viewports scroll in-frame (see .aov-plot-area)
+        // Readable-minimum panel width; narrower viewports scroll in-frame
+        // (see .aov-plot-area). Texts wider than their categories raise it
+        // for their plot (_readableMin).
+        var minCell = this._readableMin(id);
 
         // An auto-wrapped facet first takes as many columns as fit; with
         // authored panel widths that is all the runtime changes.
@@ -281,17 +413,31 @@ window.AoV = window.AoV || {
         // fresh regime and recomputes from the container.
         var corr = (self._corrections || {})[id];
         var width = (corr && corr.regime === regime) ? corr.width : computed;
+        // An aspect gives the plot its height from its width; an authored
+        // height caps that, and narrows the plot instead (_withAspect).
+        if (ratio) {
+            var first = kind === 'hconcat' ? (spec.hconcat[0] || {}).spec :
+                (kind === 'vconcat' || kind === 'concat') ? spec[kind][0] :
+                (kind === 'facet' || kind === 'inner') ? spec.spec : spec;
+            var cap = first && typeof first.height === 'number' ? Math.floor(first.height * ratio) : Infinity;
+            computed = Math.min(computed, cap);
+            width = Math.min(width, cap);
+        }
+        // Category labels broken onto two lines may need taller bands
+        // (_fitBrokenLabels); an aspect keeps the plot's height.
+        var broken = !ratio && this._remedyFor(id, 'breakAt', containerWidth), tall = broken && broken.tall;
+        var sized = function(node) { return self._taller(self._sized(node, width, ratio), tall, spec); };
 
         if (kind === 'hconcat') {
             spec.hconcat.forEach(function(child) {
-                if (child && child.spec) child.spec = Object.assign({}, child.spec, {width: width});
+                if (child && child.spec) child.spec = sized(child.spec);
             });
         } else if (kind === 'vconcat' || kind === 'concat') {
             var kids = {};
-            kids[kind] = spec[kind].map(function(child) { return Object.assign({}, child, {width: width}); });
+            kids[kind] = spec[kind].map(sized);
             spec = Object.assign({}, spec, kids);
         } else if (kind === 'facet' || kind === 'inner') {
-            spec.spec = Object.assign({}, spec.spec, {width: width});
+            spec.spec = sized(spec.spec);
         } else {
             // 'top' and 'encfacet' both write top-level width: total span
             // for plain/layered specs, per-cell width for encoding facets.
@@ -299,14 +445,146 @@ window.AoV = window.AoV || {
             // Leaving fit-x here hides clipped titles/legends from the
             // post-paint measurement and can consume the whole plot width.
             var container = spec.width === 'container';
-            spec = Object.assign({}, spec, {width: width});
+            spec = sized(spec);
             if (container) spec.autosize = Object.assign({},
                 typeof spec.autosize === 'object' ? spec.autosize : {}, {type: 'pad'});
         }
+        // A legend beside the plot moves above it while the plot could not
+        // otherwise fit (_applyFitRemedy).
+        var movable = this._sideLegendsMovable(spec);
+        if (movable && this._remedyFor(id, 'legendTop', containerWidth)) spec = this._withTopLegends(spec);
         self._computedWidths = self._computedWidths || {};
         self._computedWidths[id] = {kind: kind, width: width, computed: computed, nCols: nCols,
-            budget: containerWidth, regime: regime, wrapRegime: wrap ? wrapRegime : null};
+            budget: containerWidth, regime: regime, wrapRegime: wrap ? wrapRegime : null, movable: movable,
+            floor: minCell};
         return spec;
+    },
+
+    // A legend above or below a plot does not narrow with it: a symbol
+    // legend's entries stand in one row, however many there are. When that
+    // row was wider than the budget, the width correction below took the
+    // overshoot out of the plot, gained nothing, and drew the plot at its
+    // 100 px floor with the row still running past the frame (a map with a
+    // seven-entry top legend in a 405 px column). So a fitted plot's top and
+    // bottom symbol legends wrap their entries into as many columns as fit
+    // the budget, before any width correction.
+    //
+    // _withLiveRows registers each top-level legend of the compiled spec
+    // (_legendColumnsPatch); one with authored `columns` or a vertical
+    // direction keeps its layout. After each paint _fitLegends measures the
+    // registered legends as drawn and keeps their entries' widths, which do
+    // not depend on the layout, so the next embed (this correction's, a
+    // resize's, a theme change's) computes the columns for its own budget
+    // without drawing the overflowing row first. A new spec measures afresh.
+    _LEGEND_SCALES: ['fill', 'stroke', 'shape', 'size', 'opacity', 'strokeDash', 'strokeWidth'],
+    _legendKey: function(scales) {
+        return this._LEGEND_SCALES.filter(function(p) { return scales[p]; })
+            .map(function(p) { return p + ':' + scales[p]; }).join('|');
+    },
+
+    // How many columns a measured legend takes in `budget` px: all its
+    // entries in one row when that row fits, else the most columns of its
+    // widest entry that fit. Linear in the entries; an exact fit for
+    // unequal entries would try every column count.
+    _legendColumns: function(fit, budget) {
+        var room = budget - fit.pad - fit.left - 1;
+        if (fit.sum + (fit.n - 1) * fit.gap <= room) return fit.n;
+        return Math.max(1, Math.min(fit.n - 1, Math.floor((room + fit.gap) / (fit.widest + fit.gap))));
+    },
+
+    // The compile patch: registers every top-level legend, and gives each
+    // measured one that no longer fits in one row its column count.
+    _legendColumnsPatch: function(id, vg) {
+        var self = this, info = (self._computedWidths || {})[id];
+        var fits = self._legendFits[id] = self._legendFits[id] || {};
+        var cfg = (vg.config && vg.config.legend) || {};
+        (vg.legends || []).forEach(function(L) {
+            var key = self._legendKey(L), fit = fits[key] || (fits[key] = {});
+            // Vega's own default direction is vertical; Vega-Lite writes
+            // `horizontal` for a top or bottom legend.
+            fit.fixed = L.columns != null || cfg.columns != null ||
+                (L.direction || cfg.direction || 'vertical') !== 'horizontal';
+            if (fit.fixed || !fit.n || !info) return;
+            var cols = self._legendColumns(fit, info.budget);
+            if (cols < fit.n) L.columns = cols;
+        });
+    },
+
+    // Each top or bottom symbol legend of `view` as drawn, in the drawing's
+    // layout px: its key, its entries' count, total and widest width, the
+    // narrowest gap between neighbours in a row (null with one column),
+    // where its entries start, where they end, and how many share a row.
+    _legendRows: function(view) {
+        var self = this, rows = [], pad = view.padding(), origin = view.origin();
+        (function walk(item, x) {
+            var mark = item.mark;
+            if (mark && mark.role === 'legend') {
+                if ((item.orient === 'top' || item.orient === 'bottom') && item.datum && item.datum.type === 'symbol') {
+                    var row = self._legendRow(item, x + (item.x || 0));
+                    if (row) rows.push(row);
+                }
+                return;
+            }
+            var group = mark && mark.marktype === 'group';
+            (item.items || []).forEach(function(child) { walk(child, x + (group ? item.x || 0 : 0)); });
+        })(view.scenegraph().root, (pad.left || 0) + origin[0]);
+        return rows;
+    },
+    _legendRow: function(legend, x) {
+        var block = null, entries = null;
+        (legend.items || []).forEach(function(m) { if (m.role === 'legend-entry' && m.items) block = m.items[0]; });
+        (block && block.items || []).forEach(function(m) { if (m.role === 'scope') entries = m.items; });
+        if (!entries || !entries.length || !legend.datum.scales) return null;
+        var x0 = x + (block.x || 0), firstRow = true;
+        var row = {key: this._legendKey(legend.datum.scales), n: entries.length, sum: 0, widest: 0,
+            gap: null, left: Infinity, right: -Infinity, cols: 0};
+        // The entries of a row stand left to right, and the next row starts
+        // again at the left. Their y does not tell the rows apart: a size
+        // legend centres its symbols of different sizes on the row, so that
+        // legend counted as one column and kept its row past the frame.
+        entries.forEach(function(e, i) {
+            var b = e.bounds, next = entries[i + 1];
+            row.sum += b.x2 - b.x1;
+            row.widest = Math.max(row.widest, b.x2 - b.x1);
+            row.left = Math.min(row.left, x0 + b.x1);
+            row.right = Math.max(row.right, x0 + b.x2);
+            if (i > 0 && (e.x || 0) <= (entries[i - 1].x || 0)) firstRow = false;
+            if (firstRow) row.cols++;
+            if (next && (next.x || 0) > (e.x || 0)) {
+                var gap = next.bounds.x1 - b.x2;
+                row.gap = row.gap === null ? gap : Math.min(row.gap, gap);
+            }
+        });
+        return row;
+    },
+
+    // After a paint: records each registered legend's entries and reports
+    // whether one is drawn in other columns than its budget takes (then the
+    // caller re-embeds). Entry widths do not change with the layout, so a
+    // re-embed draws the columns computed here. Should Vega lay them out
+    // otherwise, a legend stops asking after two re-embeds that did not
+    // take, until it is drawn as computed again. `refits` counts the
+    // re-embeds a legend asked for.
+    _fitLegends: function(id, info) {
+        var self = this, view = self.views[id], fits = self._legendFits[id];
+        if (!view || !fits || !info.budget) return false;
+        var pad = view.padding().right || 0, refit = false;
+        self._legendRows(view).forEach(function(row) {
+            var fit = fits[row.key];
+            if (!fit || fit.fixed) return;
+            var gap = row.gap !== null ? row.gap : fit.gap;
+            if (gap === undefined) return;
+            Object.assign(fit, {n: row.n, sum: row.sum, widest: row.widest, gap: gap, left: row.left, pad: pad});
+            if (self._legendColumns(fit, info.budget) === row.cols) {
+                fit.misses = 0;
+                return;
+            }
+            if ((fit.misses || 0) >= 2) return;
+            fit.misses = (fit.misses || 0) + 1;
+            fit.refits = (fit.refits || 0) + 1;
+            refit = true;
+        });
+        return refit;
     },
 
     // Post-embed correction for JS-sized specs. The computed cell width
@@ -327,22 +605,69 @@ window.AoV = window.AoV || {
     // paint has already widened it, so a fresh measurement opened a new
     // regime on every pass and the corrections never ended. When cells
     // already sit at the readable minimum and no further wrapping is possible,
-    // the frame's in-frame scroll takes over.
+    // the frame's in-frame scroll takes over. Before it does, and before the
+    // plot is squeezed to that minimum for nothing, the figure tries the
+    // layouts of _applyFitRemedy. Legends beside the plot move above it
+    // earlier still, before a shrink would leave a grid of fixed columns
+    // narrower than _PLOT_WIDTH_DEFAULT per panel. A shrink that no longer
+    // narrows the drawing (a title or a legend entry wider than the frame is
+    // what overflows) gives the plot back its width instead of dropping it
+    // to the minimum. Before any of this, category texts that overlap each
+    // other turn upright or raise that minimum, whether or not the figure
+    // fits its frame (_fitBandTexts). First of all, and in a figure the
+    // runtime does not size too, category labels Vega-Lite stands upright
+    // that fit level are drawn level, and such labels that stop fitting
+    // stand up again (_fitLabelAngles).
     _fitCorrection: function(id, reembed) {
         var self = window.AoV || {};
         var info = (self._computedWidths || {})[id];
-        if (!info) return;
-        var corrected = self._correctedRegime && self._correctedRegime[id] === info.regime;
         var el = self._elOf(id);
         var drawing = el && el.querySelector('canvas.marks, svg.marks');
+        if (!info) {
+            if (!self._unmeasured[id] || (drawing && drawing.clientWidth)) {
+                if (self._fitLabelAngles) self._fitLabelAngles(id, function() { reembed(); });
+            }
+            return;
+        }
         if (!drawing) return;
+        // A drawing inside a `display: none` ancestor has `clientWidth === 0`.
+        // Measuring it would read `over = -info.budget` and widen the plot back
+        // to its uncorrected width (pushing its legend past the frame once
+        // shown), or miss an overflow/reflow from rows updated while hidden
+        // (snag hidden-geoshape-50930aa6). Defer until the container is laid
+        // out again (`_measurableAgain`).
+        if (!drawing.clientWidth) {
+            self._deferUnmeasured(id);
+            return;
+        }
+        var corrected = self._correctedRegime && self._correctedRegime[id] === info.regime;
+        if (self._fitLabelAngles(id, function() { reembed(info.budget, true); })) return;
+        // Authored panel widths keep their row while it fits the frame; a
+        // row that runs past it reflows (_applyFitRemedy). Nothing else of
+        // such a plot is ours to change.
+        if (info.kind === 'row') {
+            if (drawing.clientWidth - info.budget > 2) self._applyFitRemedy(id, info, reembed);
+            return;
+        }
+        // A top or bottom legend wider than the budget wraps first; it
+        // would not narrow with the plot (_fitLegends).
+        if (self._fitLegends(id, info)) {
+            reembed(info.budget, true);
+            return;
+        }
+        // Category labels and texts that overlap each other turn upright or
+        // widen the plot, whether or not the figure fits (_fitBandTexts).
+        if (self._fitBandTexts(id, info, reembed)) return;
+        // Category labels a break left too close to their neighbours make
+        // their bands taller (_fitBrokenLabels).
+        if (self._fitBrokenLabels(id, info, reembed)) return;
         // Layout px (pre-zoom): CSS zoom scales the drawing and the budget's
         // container alike, so the factor cancels in the difference.
         var rendered = drawing.clientWidth;
         var over = rendered - info.budget;
         self._correctedRegime = self._correctedRegime || {};
         self._corrections = self._corrections || {};
-        var minCell = 100;
+        var minCell = self._readableMin(id);
         var perCell = (info.kind === 'facet' || info.kind === 'encfacet' || info.kind === 'hconcat' ||
             info.kind === 'concat') && info.nCols > 0;
         // A relayout can also need less room than the correction made: a mark
@@ -367,14 +692,36 @@ window.AoV = window.AoV || {
             reembed(info.budget);
             return;
         }
-        // Automatic wraps can fit exactly; even a 1px overshoot gives their
-        // scroll frame a horizontal scrollbar. Preserve the existing rounding
-        // tolerance for shapes whose column count is not ours to change.
-        if (over <= (info.wrapRegime ? 0 : 2)) return;
+        // A fitted figure fits exactly: even a 1px overshoot gives its frame
+        // a horizontal scrollbar. The budget is already floored to whole
+        // layout px (_sizingBudget), so no rounding slack is needed. A shrink
+        // rarely gains 1:1 (a map's plot 86px narrower drew 84px narrower),
+        // and a 2px slack here left such figures 2px past their frame (snag
+        // fitted-figure-2p-068e80f3); the next pass takes the rest.
+        if (over <= 0) return;
+        var previous = self._corrections[id];
+        // A shrink that gained nothing gave the plot its width back: what
+        // overflows is not the plot, and the frame scrolls by it. Only a
+        // relayout whose chrome overflows further corrects again.
+        if (previous && previous.stuck && previous.regime === info.regime) {
+            if (corrected) {
+                previous.stuckOver = over;
+                return;
+            }
+            if (over <= (previous.stuckOver === undefined ? over : previous.stuckOver) + 2) return;
+            delete self._corrections[id];
+            previous = null;
+        }
+        // Columns this correction cannot change: an authored count, a facet
+        // grid's, or an automatic wrap down to one column.
+        var fixedColumns = !info.wrapRegime || info.nCols <= 1;
         if (info.kind === 'wrap' || (info.wrapRegime && info.width <= minCell)) {
             // Authored widths stay; fitted cells have exhausted their readable
             // width. In either case only an automatic count may be reduced.
-            if (info.nCols <= 1) return;
+            if (info.nCols <= 1) {
+                self._applyFitRemedy(id, info, reembed);
+                return;
+            }
             var cols = Math.max(1, Math.min(info.nCols - 1,
                 Math.floor(info.nCols * info.budget / rendered)));
             self._correctedRegime[id] = info.regime;
@@ -382,21 +729,954 @@ window.AoV = window.AoV || {
             reembed(info.budget);
             return;
         }
+        // Even with the plot at the readable minimum the chrome beside it
+        // would not fit: try another layout before squeezing the plot.
+        if (fixedColumns) {
+            var span = perCell ? info.nCols * info.width : info.width;
+            var least = perCell ? info.nCols * minCell : minCell;
+            if (rendered - span + least > info.budget + 2 && self._applyFitRemedy(id, info, reembed)) return;
+        }
         var shrink = perCell ? Math.ceil(over / info.nCols) : Math.ceil(over);
-        var previous = self._corrections[id];
-        if (corrected && previous && previous.previousWidth > info.width) {
+        // A drawing that grew while its plot narrowed changed for another
+        // reason, such as the rows a data change brought in between: that
+        // shrink's gain is unknown, so the overflow is corrected afresh.
+        // Read as a gain, it dropped the plot to the readable minimum.
+        if (corrected && previous && previous.previousWidth > info.width &&
+                rendered <= previous.previousRendered + 2) {
             // Use the observed width reduction when fixed-size titles or
             // labels kept some columns from shrinking with their cells.
             var gain = (previous.previousRendered - rendered) / (previous.previousWidth - info.width);
+            if (!(gain > 0.05) && fixedColumns) {
+                // Narrowing the plot no longer narrows the figure. Another
+                // layout may still help; otherwise the plot takes back the
+                // width it had and the frame scrolls by what overflows.
+                if (self._applyFitRemedy(id, info, reembed)) return;
+                self._correctedRegime[id] = info.regime;
+                self._corrections[id] = {regime: info.regime, width: previous.previousWidth,
+                    wrapRegime: info.wrapRegime, cols: info.nCols, stuck: true};
+                reembed(info.budget);
+                return;
+            }
             shrink = gain > 0 ? Math.max(shrink, Math.ceil(over / gain)) : info.width - minCell;
         }
         var newWidth = Math.max(minCell, info.width - shrink);
-        if (newWidth >= info.width) return;
+        if (newWidth >= info.width) {
+            // At the readable minimum and still over.
+            if (fixedColumns) self._applyFitRemedy(id, info, reembed);
+            return;
+        }
+        // Legends beside the plot would leave it narrower than a plot's
+        // default width: they move above it instead, and the plot keeps the
+        // frame (snag legend-beside-sq-8c1be884, decision 172xv1x).
+        if (fixedColumns && newWidth < self._PLOT_WIDTH_DEFAULT &&
+                self._applyFitRemedy(id, info, reembed, true)) return;
         self._correctedRegime[id] = info.regime;
         self._corrections[id] = {regime: info.regime, width: newWidth,
             wrapRegime: info.wrapRegime, cols: info.nCols,
             previousWidth: info.width, previousRendered: rendered};
         reembed(info.budget);
+    },
+
+    // A plot's aspect, its width over its height (`config(axis=(; aspect=…))`,
+    // Julia's `_axis_aspect`): a number, or for `DataAspect()` the ratio of its
+    // drawn x span to its y span once measured (_fitAspect); else null.
+    _aspectRatio: function(id, spec) {
+        var a = spec && spec._aov && spec._aov.aspect;
+        if (typeof a === 'number' && a > 0) return a;
+        var m = a === 'data' && this._dataAspects[id];
+        return m ? m.ratio : null;
+    },
+    // A plot node at `width`, with the height its aspect gives that width.
+    _sized: function(node, width, ratio) {
+        var out = Object.assign({}, node, {width: width});
+        if (ratio) out.height = Math.max(1, Math.round(width / ratio));
+        return out;
+    },
+    // A plot of authored width with an aspect: its height follows that
+    // width, within an authored height, which narrows the plot instead.
+    _withAspect: function(spec, ratio) {
+        if (!ratio || !spec) return spec;
+        var key = spec.spec ? 'spec' : null, node = key ? spec.spec : spec;
+        if (typeof node.width !== 'number') return spec;
+        var width = node.width;
+        if (typeof node.height === 'number') width = Math.min(width, Math.floor(node.height * ratio));
+        var out = this._sized(node, width, ratio);
+        return key ? Object.assign({}, spec, {spec: out}) : out;
+    },
+    // A `DataAspect()` plot draws one data unit as long on both axes: its
+    // height is its width times its y span over its x span. The spans are
+    // the domains of its x and y scales as drawn (on a log scale, in decades),
+    // so the first drawing re-embeds with that height once, and later ones
+    // only when the ratio moves by more than 1% (a nice domain can change
+    // with the height), at most three times per spec. A plot with no linear
+    // or log x and y scale shared by its panels keeps its height. Returns
+    // whether it re-embedded.
+    _fitAspect: function(id, view, reembed) {
+        var spec = (this._cur[id] || {}).spec;
+        if (!view || !spec || !spec._aov || spec._aov.aspect !== 'data') return false;
+        var span = function(name) {
+            var scale;
+            try { scale = view.scale(name); } catch (e) { return null; }
+            if (!scale || typeof scale.domain !== 'function' || (scale.type !== 'linear' && scale.type !== 'log')) return null;
+            var d = scale.domain(), a = +d[0], b = +d[d.length - 1];
+            if (scale.type === 'log') { a = Math.log10(Math.abs(a)); b = Math.log10(Math.abs(b)); }
+            var v = Math.abs(b - a);
+            return isFinite(v) && v > 0 ? v : null;
+        };
+        var x = span('x'), y = span('y');
+        if (!x || !y) return false;
+        var ratio = x / y, prev = this._dataAspects[id];
+        if (prev && (Math.abs(prev.ratio / ratio - 1) < 0.01 || prev.count >= 3)) return false;
+        this._dataAspects[id] = {ratio: ratio, count: (prev ? prev.count : 0) + 1};
+        var info = (this._computedWidths || {})[id];
+        reembed(info ? info.budget : undefined);
+        return true;
+    },
+
+    // A fitted figure that would overflow its frame with its plot at the
+    // readable minimum, or whose overflow shrinking the plot no longer
+    // reduces, tries these layouts in turn before its frame scrolls (snag
+    // viewed-portfolio-6a804061, decision 00dn89i):
+    // 0. a row of facet panels whose columns are the author's (_reflowRow)
+    //    reflows into as many as fit, never more than it had (_reflowed;
+    //    snag facet-panels-do-c5e27bab, decision 011uy8g). Its columns then
+    //    drop to one before the next layouts are tried (_fitCorrection). A
+    //    row of authored panel widths gets this layout alone;
+    // 1. its legends beside the plot, when none has an authored `orient`,
+    //    move above it (_withTopLegends), where their entries wrap into as
+    //    many columns as fit (_legendColumnsPatch) and several legends stack;
+    // 2. a horizontal axis title wider than its plot that reaches past the
+    //    frame breaks at its spaces into the fewest lines no wider than the
+    //    room the plot has (_titleBreakAt, _titleBreaksPatch; snag
+    //    bottom-legend-an-fd567a78), and so does a facet's column title
+    //    wider than its panels, the x title they share included (snag
+    //    on-a-phone-one-c-1e3eb131). A narrower frame that still needs it
+    //    breaks it into more lines. It comes before the legends below: a
+    //    title reaching left of the axes pushes the plot, and every legend
+    //    laid out from its edge, to the right;
+    // 3. legends above or below the plot, when one reaches past the frame,
+    //    start at the figure's left edge instead of the plot's, so the room
+    //    under a column of row names is theirs too (_bandLegendsPast,
+    //    _legendFramePatch). An authored `orient` stays: only where the
+    //    legend starts changes;
+    // 4. long labels break onto two lines at the space nearest their middle
+    //    (_labelBreakAt, _labelBreaksPatch): the category labels of a left or
+    //    right axis, the labels of a legend beside the plot or one whose
+    //    entries reach past the frame, and a facet panel's label wider than
+    //    its panel that reaches past the frame. A category label it breaks
+    //    is centred on its tick, and bands too low for it grow taller
+    //    (_fitBrokenLabels; snag a-row-faceted-do-15a7d040).
+    // Every word stays. Each is tried once and kept for its budget and every
+    // narrower one, so a narrower resize draws it at once and a wider one
+    // tries without it.
+    // The legends beside the plot also move, alone (`legendsOnly`), before
+    // the plot would be narrowed below _PLOT_WIDTH_DEFAULT to make room for
+    // them (snag legend-beside-sq-8c1be884, decision 172xv1x): with only the
+    // floor as the trigger, a 423 px frame drew a square map 121 px wide
+    // beside its legends while a 383 px frame drew it 330 px wide below
+    // them. A figure whose plot keeps that width beside its legends and fits
+    // its frame gets none of these layouts. A panel row never reflows for
+    // that: only one that would not fit even at the minimum does. Returns
+    // whether it re-embedded for one.
+    _applyFitRemedy: function(id, info, reembed, legendsOnly) {
+        var self = this, view = self.views[id];
+        if (!view) return false;
+        var budget = info.budget, rem = self._fitRemedies[id] = self._fitRemedies[id] || {};
+        var titles = self._remedyFor(id, 'titleBreak', budget), titleAt;
+        if (!legendsOnly && !self._remedyFor(id, 'reflow', budget) && self._reflowRow((self._cur[id] || {}).spec)) {
+            rem.reflow = {budget: budget};
+        } else if (info.kind === 'wrap' || info.kind === 'row') {
+            return false;
+        } else if (!self._remedyFor(id, 'legendTop', budget) && info.movable && self._sideLegends(view)) {
+            rem.legendTop = {budget: budget};
+        } else if (legendsOnly) {
+            return false;
+        } else if ((titleAt = self._titleBreakAt(view, info)) && !(titles && titleAt >= titles.at)) {
+            rem.titleBreak = {budget: titles ? titles.budget : budget, at: titleAt};
+        } else if (!self._remedyFor(id, 'legendLeft', budget) && self._bandLegendsPast(view, budget)) {
+            rem.legendLeft = {budget: budget};
+        } else if (!self._remedyFor(id, 'breakAt', budget)) {
+            var at = self._labelBreakAt(view, budget);
+            if (!at) return false;
+            rem.breakAt = {budget: budget, at: at};
+        } else {
+            return false;
+        }
+        // The new layout is sized afresh, and compiled into the spec: a
+        // relayout's in-place width signal cannot draw it. A row of authored
+        // widths had no correction to drop.
+        if (self._corrections) delete self._corrections[id];
+        if (self._correctedRegime) delete self._correctedRegime[id];
+        reembed(budget, true);
+        return true;
+    },
+    _remedyFor: function(id, name, budget) {
+        var r = (this._fitRemedies[id] || {})[name];
+        return r && budget <= r.budget ? r : null;
+    },
+
+    // The readable minimum of a fitted plot's width (of each panel's, in a
+    // facet or a concatenation): 100 px, or the width its texts in the
+    // categories of a horizontal band scale need, once measured
+    // (_fitBandTexts).
+    _readableMin: function(id) {
+        return Math.max(100, this._bandFloors[id] || 0);
+    },
+
+    // The texts `view` draws in the categories of its horizontal band and
+    // point scales, in the drawing's layout px:
+    // - `labels`, one entry per top or bottom axis on such a scale: its
+    //   scale and orient, the scale's step, its widest label and its tallest
+    //   (an upright label's length), whether every label is horizontal
+    //   (`flat`) or every one upright, and whether two neighbours overlap.
+    //   A label Vega hid (`labelOverlap`) does not count;
+    // - `cells`, keyed by scale, for the text marks such a scale places
+    //   (`x: {scale, band}`: a heat map's values, labels on bars): the
+    //   scale's step and the widest text.
+    _bandTexts: function(id, view) {
+        var vg = (this._results[id] || {}).vgSpec, placed = {}, steps = {};
+        (function walk(g) {
+            (g.marks || []).forEach(function(m) {
+                var x = m.type === 'text' && m.encode && m.encode.update && m.encode.update.x;
+                if (x && !Array.isArray(x) && typeof x.scale === 'string' && m.name) placed[m.name] = x.scale;
+                if (m.type === 'group') walk(m);
+            });
+        })(vg || {});
+        var stepOf = function(name) {
+            if (!(name in steps)) {
+                var s = null;
+                try { s = name ? view.scale(name) : null; } catch (e) { s = null; }
+                steps[name] = s && typeof s.step === 'function' && s.step() > 0 ? s.step() : null;
+            }
+            return steps[name];
+        };
+        var shown = function(item) {
+            return item.bounds && item.opacity !== 0 && item.text != null &&
+                [].concat(item.text).join('').trim() !== '';
+        };
+        var labels = [], cells = {};
+        (function walk(node) {
+            var mark = node.mark, role = mark && mark.role;
+            if (role === 'axis') {
+                var scale = node.datum && node.datum.scale, step = stepOf(scale);
+                if (!step || (node.orient !== 'top' && node.orient !== 'bottom')) return;
+                var items = [];
+                (function collect(n) {
+                    if (n.mark && n.mark.role === 'axis-label') {
+                        if (shown(n)) items.push(n);
+                        return;
+                    }
+                    (n.items || []).forEach(collect);
+                })(node);
+                if (!items.length) return;
+                items.sort(function(a, b) { return a.bounds.x1 - b.bounds.x1; });
+                var entry = {scale: scale, orient: node.orient, step: step, widest: 0, tall: 0,
+                    flat: true, upright: true, overlap: false};
+                items.forEach(function(l, i) {
+                    var angle = (((l.angle || 0) % 180) + 180) % 180;
+                    if (angle !== 0) entry.flat = false;
+                    if (angle !== 90) entry.upright = false;
+                    entry.widest = Math.max(entry.widest, l.bounds.x2 - l.bounds.x1);
+                    entry.tall = Math.max(entry.tall, l.bounds.y2 - l.bounds.y1);
+                    if (i > 0 && items[i - 1].bounds.x2 > l.bounds.x1 + 0.5) entry.overlap = true;
+                });
+                labels.push(entry);
+                return;
+            }
+            if (mark && mark.marktype === 'text' && role === 'mark' && placed[mark.name]) {
+                var name = placed[mark.name], st = stepOf(name);
+                if (st && shown(node)) {
+                    var c = cells[name] || (cells[name] = {step: st, widest: 0});
+                    c.widest = Math.max(c.widest, node.bounds.x2 - node.bounds.x1);
+                }
+                return;
+            }
+            (node.items || []).forEach(walk);
+        })(view.scenegraph().root);
+        return {labels: labels, cells: cells};
+    },
+
+    // Texts in the categories of a fitted plot's horizontal band scales
+    // that run into each other, whether or not the figure fits its frame:
+    // ten "0–10%" labels set horizontal under a 265 px plot, a heat map's
+    // values in 18 px columns (snag plot-narrowed-to-fa563390, decision
+    // 1uuwtcu). After a paint:
+    // 1. an axis whose labels the author set horizontal, two of which
+    //    overlap, draws them upright (_labelsUprightPatch): Vega-Lite's own
+    //    angle for a category axis whose author sets none. It is kept for
+    //    its budget and every narrower one; a wider frame tries the labels
+    //    horizontal again;
+    // 2. texts still wider than their categories (a heat map's values, or
+    //    upright labels in categories narrower than a line) raise the
+    //    plot's readable minimum (_readableMin) to the width at which the
+    //    widest fits its category with 4 px to spare. The plot is drawn at
+    //    least that wide; a figure that then overflows its frame tries the
+    //    layouts of _applyFitRemedy as at the fixed minimum, and its frame
+    //    scrolls by what remains.
+    // A figure whose texts fit their categories is drawn as before. Authored
+    // panel widths and automatic wraps keep their widths. Labels the runtime
+    // drew level itself are _fitLabelAngles's, not the author's. Returns
+    // whether it re-embedded.
+    _fitBandTexts: function(id, info, reembed) {
+        var self = this, view = self.views[id];
+        if (!view || !info.width || info.kind === 'wrap' || info.kind === 'row') return false;
+        var texts = self._bandTexts(id, view), budget = info.budget;
+        var ours = ((self._fitRemedies[id] || {}).labelsLevel || {}).axes || {};
+        var flat = texts.labels.filter(function(a) { return a.flat && a.overlap && !ours[a.scale + '|' + a.orient]; });
+        if (flat.length && !self._remedyFor(id, 'labelsUpright', budget)) {
+            var axes = {};
+            flat.forEach(function(a) { axes[a.scale + '|' + a.orient] = true; });
+            var rem = self._fitRemedies[id] = self._fitRemedies[id] || {};
+            rem.labelsUpright = {budget: budget, axes: axes};
+            // As a layout of _applyFitRemedy: sized afresh, compiled in.
+            if (self._corrections) delete self._corrections[id];
+            if (self._correctedRegime) delete self._correctedRegime[id];
+            reembed(budget, true);
+            return true;
+        }
+        var ratio = 1;
+        texts.labels.forEach(function(a) {
+            if (a.upright && a.overlap) ratio = Math.max(ratio, (a.widest + 4) / a.step);
+        });
+        Object.keys(texts.cells).forEach(function(k) {
+            var c = texts.cells[k];
+            if (c.widest > c.step + 0.5) ratio = Math.max(ratio, (c.widest + 4) / c.step);
+        });
+        if (ratio <= 1) return false;
+        // A plot its aspect keeps narrower than the minimum (_withAspect)
+        // cannot reach a higher one: it is not raised again.
+        var floor = Math.ceil(info.width * ratio);
+        if (floor <= self._readableMin(id) + 1) return false;
+        self._bandFloors[id] = floor;
+        // The plot is sized afresh against the new minimum.
+        if (self._corrections) delete self._corrections[id];
+        if (self._correctedRegime) delete self._correctedRegime[id];
+        reembed(budget, true);
+        return true;
+    },
+
+    // The compile patch for the upright labels of _fitBandTexts: each top
+    // or bottom axis it names draws its labels at 270°, aligned to their
+    // tick as Vega-Lite aligns its own upright labels (`right` under the
+    // plot, `left` above it, baseline `middle`), in place of any angle,
+    // align or baseline of the author's.
+    _labelsUprightPatch: function(id, vg) {
+        var info = (this._computedWidths || {})[id];
+        var r = info && this._remedyFor(id, 'labelsUpright', info.budget);
+        if (!r) return;
+        this._patchLabelAxes(vg, r.axes, function(a) {
+            return {labelAngle: 270, labelAlign: a.orient === 'top' ? 'left' : 'right', labelBaseline: 'middle'};
+        });
+    },
+
+    // The compile patch for the level labels of _fitLabelAngles: each top or
+    // bottom axis it names draws its labels at 0°, centred on their tick,
+    // hanging under the plot (baseline `top`) or standing on it (`bottom`),
+    // as Vega-Lite draws labels an author sets level.
+    _labelsLevelPatch: function(id, vg) {
+        var r = (this._fitRemedies[id] || {}).labelsLevel;
+        if (!r) return;
+        this._patchLabelAxes(vg, r.axes, function(a) {
+            return {labelAngle: 0, labelAlign: 'center', labelBaseline: a.orient === 'top' ? 'bottom' : 'top'};
+        });
+    },
+
+    // Each axis of a compiled spec, in every panel, that `axes` names
+    // (`scale|orient`) takes the label angle, align and baseline `props(axis)`
+    // gives, in place of those of its own label encode.
+    _patchLabelAxes: function(vg, axes, props) {
+        (function walk(g) {
+            (g.axes || []).forEach(function(a, i) {
+                if (!axes[a.scale + '|' + a.orient]) return;
+                var out = Object.assign({}, a, props(a));
+                var lu = a.encode && a.encode.labels && a.encode.labels.update;
+                if (lu && (lu.angle || lu.align || lu.baseline)) {
+                    var update = Object.assign({}, lu);
+                    delete update.angle;
+                    delete update.align;
+                    delete update.baseline;
+                    out.encode = Object.assign({}, a.encode,
+                        {labels: Object.assign({}, a.encode.labels, {update: update})});
+                }
+                g.axes[i] = out;
+            });
+            (g.marks || []).forEach(function(m) { if (m.type === 'group') walk(m); });
+        })(vg);
+    },
+
+    // Category labels Vega-Lite stands upright by default although they
+    // would fit level: groups "1" to "5" read sideways under a plot with
+    // room for them, where Makie and `sdraw` draw them level (snag
+    // aov-x-label-angl-ade320d5, design decision 08nuoo5). After a paint,
+    // in any figure the runtime draws, whatever sizes it:
+    // 1. labels it drew level that a narrower frame or new rows leave
+    //    overlapping, or wider than their category, stand upright again.
+    //    That axis is tried level again only once its categories are wider,
+    //    or its longest label shorter, than when it stood up;
+    // 2. otherwise each top or bottom axis of a band or point scale
+    //    (_bandTexts) whose labels stand upright is drawn level
+    //    (_labelsLevelPatch) when its longest label fits each category with
+    //    4 px to spare, in every panel that draws it. Not in a figure that
+    //    sets an x label angle of its own (_xLabelAngleAuthored), nor on an
+    //    axis _fitBandTexts stood upright.
+    // One change per paint; returns whether it re-embedded (`reembed()`).
+    // Labels on number and date axes and on y axes keep their angle, as do
+    // `vsave` files, which Vega-Lite draws alone.
+    _fitLabelAngles: function(id, reembed) {
+        var self = this, view = self.views[id];
+        if (!view || !self._bandAxisIn((self._results[id] || {}).vgSpec)) return false;
+        var axes = {};
+        self._bandTexts(id, view).labels.forEach(function(a) {
+            var k = a.scale + '|' + a.orient, b = axes[k];
+            if (!b) { axes[k] = Object.assign({}, a); return; }
+            b.step = Math.min(b.step, a.step);
+            b.widest = Math.max(b.widest, a.widest);
+            b.tall = Math.max(b.tall, a.tall);
+            b.flat = b.flat && a.flat;
+            b.upright = b.upright && a.upright;
+            b.overlap = b.overlap || a.overlap;
+        });
+        var rem = self._fitRemedies[id] || {}, level = rem.labelsLevel, up = rem.labelsUpright;
+        var keys = Object.keys(axes), changed = false;
+        if (level) keys.forEach(function(k) {
+            var a = axes[k];
+            if (!level.axes[k] || !a.flat || !(a.overlap || a.widest > a.step + 0.5)) return;
+            delete level.axes[k];
+            level.refused[k] = {step: a.step, widest: a.widest};
+            changed = true;
+        });
+        if (!changed && !self._xLabelAngleAuthored((self._cur[id] || {}).spec)) keys.forEach(function(k) {
+            var a = axes[k], no = level && level.refused[k];
+            if (!a.upright || (level && level.axes[k]) || (up && up.axes[k]) || a.tall + 4 > a.step) return;
+            if (no && a.step <= no.step + 0.5 && a.tall >= no.widest - 0.5) return;
+            level = rem.labelsLevel = level || {axes: {}, refused: {}};
+            level.axes[k] = true;
+            self._fitRemedies[id] = rem;
+            changed = true;
+        });
+        if (changed) reembed();
+        return changed;
+    },
+
+    // Whether a compiled spec draws a top or bottom axis on a band or point
+    // scale, in any panel: the axes whose labels _fitLabelAngles measures.
+    _bandAxisIn: function(vg) {
+        var bands = {}, found = false;
+        (function walk(g, outer) {
+            var scoped = Object.assign({}, outer);
+            (g.scales || []).forEach(function(s) { scoped[s.name] = s.type === 'band' || s.type === 'point'; });
+            (g.axes || []).forEach(function(a) {
+                if ((a.orient === 'top' || a.orient === 'bottom') && scoped[a.scale]) found = true;
+            });
+            (g.marks || []).forEach(function(m) { if (!found && m.type === 'group') walk(m, scoped); });
+        })(vg || {}, bands);
+        return found;
+    },
+
+    // Whether a Vega-Lite spec sets the angle of its x axes' labels anywhere:
+    // on an x encoding's axis (`labelAngle`, or `angle` in its label encode),
+    // in a style, or in an axis config that can reach a category x axis
+    // (where `config(axis=(; xticklabelrotation))` writes it).
+    _X_ANGLE_CONFIGS: ['axis', 'axisX', 'axisBottom', 'axisTop', 'axisBand', 'axisPoint',
+        'axisDiscrete', 'axisXBand', 'axisXPoint', 'axisXDiscrete'],
+    _xLabelAngleAuthored: function(spec) {
+        var angled = function(o) {
+            if (!o || typeof o !== 'object') return false;
+            var u = o.encode && o.encode.labels && o.encode.labels.update;
+            return o.labelAngle !== undefined || !!(u && u.angle !== undefined);
+        };
+        var cfg = (spec && spec.config) || {}, styles = cfg.style || {};
+        if (this._X_ANGLE_CONFIGS.some(function(k) { return angled(cfg[k]); }) ||
+            Object.keys(styles).some(function(k) { return angled(styles[k]); })) return true;
+        var found = false;
+        (function walk(o, key) {
+            if (found || !o || typeof o !== 'object' || key === 'data' || key === 'datasets' ||
+                key === 'config' || key === '_aov') return;
+            if (Array.isArray(o)) {
+                for (var i = 0; i < o.length && !found; i++) walk(o[i]);
+                return;
+            }
+            if (o.encoding && o.encoding.x && angled(o.encoding.x.axis)) {
+                found = true;
+                return;
+            }
+            Object.keys(o).forEach(function(k) { walk(o[k], k); });
+        })(spec);
+        return found;
+    },
+
+    // A data change whose relayout keeps the drawing's size calls no resize
+    // listener (_refitOnRelayout), and a figure the runtime does not size has
+    // none: once the new rows are drawn, its category labels are measured
+    // again here (_fitLabelAngles). A re-embed a resize listener started for
+    // the same rows has already changed the layout this reads, so the two
+    // never both re-embed.
+    _refitLabelAngles: function(id, view) {
+        var self = this;
+        if (!self._bandAxisIn((self._results[id] || {}).vgSpec)) return;
+        view.runAsync().then(function() {
+            var redo = self._reembeds[id];
+            if (self.views[id] !== view || self._inFlight[id] || !redo) return;
+            var info = (self._computedWidths || {})[id];
+            var el = self._elOf(id), drawing = el && el.querySelector('canvas.marks, svg.marks');
+            if (!drawing || !drawing.clientWidth) {
+                if (info) self._deferUnmeasured(id);
+                if (info || self._unmeasured[id]) return;
+            }
+            self._fitLabelAngles(id, function() { redo(info ? info.budget : undefined); });
+        });
+    },
+
+    // Whether the legends of a spec stand beside the plot by default: no
+    // `orient` in its legend config or on any channel's legend.
+    _sideLegendsMovable: function(spec) {
+        var cfg = spec.config && spec.config.legend;
+        if (cfg && cfg.orient) return false;
+        var authored = false;
+        (function walk(o, key) {
+            if (authored || !o || typeof o !== 'object' || key === 'data' || key === 'datasets' ||
+                key === 'config' || key === '_aov') return;
+            if (Array.isArray(o)) {
+                for (var i = 0; i < o.length && !authored; i++) walk(o[i]);
+                return;
+            }
+            if (o.legend && typeof o.legend === 'object' && o.legend.orient) {
+                authored = true;
+                return;
+            }
+            Object.keys(o).forEach(function(k) { walk(o[k], k); });
+        })(spec);
+        return !authored;
+    },
+
+    // The spec with its legends above the plot, stacked one under another
+    // from its left edge.
+    _withTopLegends: function(spec) {
+        var cfg = Object.assign({}, spec.config);
+        var legend = cfg.legend = Object.assign({}, cfg.legend, {orient: 'top'});
+        var layout = legend.layout = Object.assign({}, legend.layout);
+        layout.top = Object.assign({anchor: 'start', direction: 'vertical'}, layout.top);
+        return Object.assign({}, spec, {config: cfg});
+    },
+
+    // How many legends `view` draws beside its plot.
+    _sideLegends: function(view) {
+        var n = 0;
+        (function walk(node) {
+            var mark = node.mark;
+            if (mark && mark.role === 'legend') {
+                if (node.orient === 'left' || node.orient === 'right') n++;
+                return;
+            }
+            (node.items || []).forEach(walk);
+        })(view.scenegraph().root);
+        return n;
+    },
+
+    // Whether a legend above or below the plot of `view` reaches past the
+    // budget while it starts right of the figure's left edge: Vega lays such
+    // a legend out from the plot's left edge, so a column of row names beside
+    // the plot pushed it out of a frame it would fit (snag
+    // bottom-legend-an-fd567a78). In the drawing's layout px.
+    _bandLegendsPast: function(view, budget) {
+        var pad = view.padding(), origin = view.origin(), left = pad.left || 0, past = false;
+        (function walk(node, x) {
+            var mark = node.mark;
+            if (mark && mark.role === 'legend') {
+                var b = node.bounds;
+                if ((node.orient === 'top' || node.orient === 'bottom') && b &&
+                        x + b.x2 > budget + 1 && x + b.x1 > left + 2) past = true;
+                return;
+            }
+            var group = mark && mark.marktype === 'group';
+            (node.items || []).forEach(function(child) { walk(child, x + (group ? node.x || 0 : 0)); });
+        })(view.scenegraph().root, left + origin[0]);
+        return past;
+    },
+
+    // The compile patch for the legendLeft remedy: Vega anchors a top or
+    // bottom legend to the figure's bounds (its axes included) instead of
+    // the plot's group, so it starts at the figure's left edge. A frame the
+    // author gave the layout stays.
+    _legendFramePatch: function(id, vg) {
+        var info = (this._computedWidths || {})[id];
+        if (!info || !this._remedyFor(id, 'legendLeft', info.budget)) return;
+        var cfg = vg.config = Object.assign({}, vg.config);
+        var legend = cfg.legend = Object.assign({}, cfg.legend);
+        var layout = legend.layout = Object.assign({}, legend.layout);
+        ['top', 'bottom'].forEach(function(o) { layout[o] = Object.assign({frame: 'bounds'}, layout[o]); });
+    },
+
+    // Whether a label or title may break onto lines: only at a space, and
+    // never one shorter than 12 characters or a number.
+    _breakable: function(t) {
+        return typeof t === 'string' && t.length >= 12 && t.indexOf(' ') > 0 &&
+            isNaN(Number(t.replace(/[\s,.  ']/g, '')));
+    },
+
+    // The length above which labels break (_breakLabel), or 0 when no label
+    // that widens the figure can: the longer line of the longest one. Counted
+    // are the category labels of a left or right axis, which widen the
+    // figure beside the plot, the labels of a legend beside the plot or
+    // of one whose entries reach past the budget, and a facet panel's label
+    // (_panelLabels) wider than its panel that reaches past the frame. A
+    // label breaks only where _breakable allows.
+    _labelBreakAt: function(view, budget) {
+        var pad = view.padding(), origin = view.origin(), longest = '', breakable = this._breakable;
+        var left = pad.left || 0, right = budget - (pad.right || 0);
+        var categories = function(guide) {
+            var name = guide.datum && guide.datum.scale, scale = null;
+            try { scale = name ? view.scale(name) : null; } catch (e) { scale = null; }
+            return !scale || typeof scale.bandwidth === 'function';
+        };
+        var labelsOf = function(guide, x, role) {
+            var out = [];
+            (function walk(node, x) {
+                var mark = node.mark;
+                if (mark && mark.role === role) {
+                    out.push({text: node.text, right: x + (node.bounds ? node.bounds.x2 : 0)});
+                    return;
+                }
+                var group = mark && mark.marktype === 'group';
+                (node.items || []).forEach(function(child) { walk(child, x + (group ? node.x || 0 : 0)); });
+            })(guide, x);
+            return out;
+        };
+        (function walk(node, x) {
+            var mark = node.mark, role = mark && mark.role;
+            if (role === 'axis' || role === 'legend') {
+                var side = node.orient === 'left' || node.orient === 'right';
+                var labels = labelsOf(node, x, role + '-label');
+                var counts = role === 'axis' ? side && categories(node) :
+                    side || labels.some(function(l) { return l.right > budget + 1; });
+                if (counts) labels.forEach(function(l) {
+                    if (breakable(l.text) && l.text.length > longest.length) longest = l.text;
+                });
+                return;
+            }
+            var group = mark && mark.marktype === 'group';
+            // Vega's facet grid sizes a column by its panels' labels, so a
+            // label wider than its panel keeps the figure as wide however
+            // narrow the panel gets: Portfolio's 49-character "Trials
+            // recommending a dose above the true MTD (%)" kept a phone's
+            // figure 7 px past its frame (snag on-a-phone-one-c-1e3eb131).
+            if (group && (role === 'column-header' || mark.name === 'cell')) {
+                var px = x + (node.x || 0);
+                (node.items || []).forEach(function(m) {
+                    if (m.role !== 'title') return;
+                    (m.items || []).forEach(function(t) {
+                        (t.items || []).forEach(function(tm) {
+                            if (tm.role !== 'title-text') return;
+                            (tm.items || []).forEach(function(l) {
+                                if (!l.bounds || l.opacity === 0) return;
+                                var x1 = px + (t.x || 0) + l.bounds.x1, x2 = px + (t.x || 0) + l.bounds.x2;
+                                var text = [].concat(l.text).join(' ');
+                                if (x2 - x1 > (node.width || 0) + 1 && (x2 > right + 1 || x1 < left + 1) &&
+                                        breakable(text) && text.length > longest.length) longest = text;
+                            });
+                        });
+                    });
+                });
+            }
+            (node.items || []).forEach(function(child) { walk(child, x + (group ? node.x || 0 : 0)); });
+        })(view.scenegraph().root, left + origin[0]);
+        var lines = longest && this._breakLabel(longest, longest.length - 1);
+        return Array.isArray(lines) ? Math.max(lines[0].length, lines[1].length) : 0;
+    },
+
+    // A label longer than `at` characters as its two lines, split at the
+    // space nearest its middle; any other label as it is.
+    _breakLabel: function(label, at) {
+        if (typeof label !== 'string' || label.length <= at) return label;
+        var mid = label.length / 2, best = -1;
+        for (var i = 0; i < label.length; i++) {
+            if (label[i] === ' ' && (best < 0 || Math.abs(i - mid) < Math.abs(best - mid))) best = i;
+        }
+        return best < 0 ? label : [label.slice(0, best), label.slice(best + 1)];
+    },
+    _registerBreakLabel: function() {
+        if (this._breakLabelRegistered || typeof vega === 'undefined' || !vega.expressionFunction) return;
+        var self = this;
+        vega.expressionFunction('aovBreakLabel', function(label, at) { return self._breakLabel(label, at); });
+        this._breakLabelRegistered = true;
+    },
+
+    // The compile patch for the label remedy: the category axes beside the
+    // plot, every symbol legend and every facet panel's label draw their
+    // labels through _breakLabel, after any `labelExpr` of their own. A
+    // label text that is a field or a value stays as it is. Vega-Lite
+    // compiles a panel's label to the `title` of its column header's group
+    // (`column-header`), or of a wrapped facet's cell (`cell`).
+    // A category label this breaks is centred on its tick (_labelLineHeight):
+    // Vega draws a text's further lines below its first, so a broken label
+    // hung a line below its category, over the next one's label (snag
+    // a-row-faceted-do-15a7d040). A label the author's own `labelExpr`
+    // makes an array of lines stays where Vega puts it.
+    _labelBreaksPatch: function(id, vg) {
+        var self = this, info = (this._computedWidths || {})[id];
+        var r = info && this._remedyFor(id, 'breakAt', info.budget);
+        if (!r) return;
+        this._registerBreakLabel();
+        var types = {};
+        (function scales(g) {
+            (g.scales || []).forEach(function(s) { types[s.name] = s.type; });
+            (g.marks || []).forEach(function(m) { if (m.type === 'group') scales(m); });
+        })(vg);
+        var breaks = function(guide, lineHeight) {
+            var encode = guide.encode = Object.assign({}, guide.encode);
+            var labels = encode.labels = Object.assign({}, encode.labels);
+            var update = labels.update = Object.assign({}, labels.update), text = update.text;
+            var from = !text ? 'datum.label' : text.signal;
+            if (!from) return;
+            var broken = 'aovBreakLabel(' + from + ', ' + r.at + ')';
+            update.text = {signal: broken};
+            if (lineHeight && !update.dy) update.dy = {signal: 'isArray(' + broken + ') && !isArray(' + from + ') ? ' +
+                (-lineHeight / 2) + ' * (length(' + broken + ') - 1) : 0'};
+        };
+        (function walk(g) {
+            (g.axes || []).forEach(function(a) {
+                if ((a.orient === 'left' || a.orient === 'right') && (types[a.scale] === 'band' || types[a.scale] === 'point'))
+                    breaks(a, self._labelLineHeight(vg, a, types[a.scale] === 'band'));
+            });
+            (g.legends || []).forEach(function(L) { if (L.type !== 'gradient') breaks(L); });
+            (g.marks || []).forEach(function(m) {
+                if (m.type !== 'group') return;
+                var text = (m.role === 'column-header' || m.name === 'cell') && m.title && m.title.text;
+                if (text && text.signal) m.title = Object.assign({}, m.title, {text: {signal: 'aovBreakLabel(' + text.signal + ', ' + r.at + ')'}});
+                else if (typeof text === 'string') m.title = Object.assign({}, m.title, {text: self._breakLabel(text, r.at)});
+                walk(m);
+            });
+        })(vg);
+    },
+
+    // The px between the lines of axis `a`'s labels as Vega spaces them:
+    // their line height, else their font size + 2 (vega-scenegraph). Read
+    // from the labels' encoding, the axis, the compiled config in Vega's
+    // order (`axisBand` over `axisLeft`/`axisRight` over `axisY` over
+    // `axis`), then the `guide-label` style, with Vega's 11 px font when
+    // none sets one. 0 when the one that applies is not a number (a signal):
+    // such labels are not centred.
+    _labelLineHeight: function(vg, a, band) {
+        var cfg = vg.config || {}, lu = (a.encode && a.encode.labels && a.encode.labels.update) || {};
+        var side = cfg['axis' + a.orient.charAt(0).toUpperCase() + a.orient.slice(1)];
+        var conf = Object.assign({}, cfg.axis, cfg.axisY, side, band ? cfg.axisBand : null);
+        var style = (cfg.style || {})['guide-label'] || {};
+        var first = function(encoded, prop, styled) {
+            if (encoded) return 'value' in encoded ? encoded.value : NaN;
+            if (a[prop] != null) return a[prop];
+            if (conf[prop] != null) return conf[prop];
+            return styled;
+        };
+        var lh = first(lu.lineHeight, 'labelLineHeight', style.lineHeight);
+        if (lh == null) {
+            var fs = first(lu.fontSize, 'labelFontSize', style.fontSize);
+            lh = fs == null ? 13 : typeof fs === 'number' ? fs + 2 : NaN;
+        }
+        return typeof lh === 'number' && isFinite(lh) && lh > 0 ? lh : 0;
+    },
+
+    // Category labels the label remedy broke (_labelBreaksPatch) that run
+    // into a neighbour's, or come within 4 px of it, make their plot
+    // taller: its bands grow until each broken label has 4 px to spare above
+    // and below. A 13-row panel 230 px high drew a two-line travel region's
+    // name over the next row's in 17.7 px bands (snag
+    // a-row-faceted-do-15a7d040). Measured after a paint, on each left or
+    // right axis, for every two neighbouring labels one of which is broken:
+    // the room they need (the upper one's extent below its tick, the lower
+    // one's above its tick, and 4 px) over the distance between their ticks.
+    // The largest ratio multiplies the plot's height (_taller), and is kept
+    // with the break for its budget and every narrower one, so a wider frame
+    // that draws the labels whole draws the plot as written. Returns whether
+    // it re-embedded; at most three times for one break.
+    _fitBrokenLabels: function(id, info, reembed) {
+        var view = this.views[id], r = view && this._remedyFor(id, 'breakAt', info.budget);
+        if (!r || (r.tallPasses || 0) >= 3 || this._aspectRatio(id, (this._cur[id] || {}).spec)) return false;
+        var need = 1;
+        var shown = function(item) {
+            return item.bounds && item.opacity !== 0 && item.text != null &&
+                [].concat(item.text).join('').trim() !== '';
+        };
+        (function walk(node) {
+            var mark = node.mark;
+            if (mark && mark.role === 'axis') {
+                if (node.orient !== 'left' && node.orient !== 'right') return;
+                var labels = [];
+                (function collect(n) {
+                    if (n.mark && n.mark.role === 'axis-label') {
+                        if (shown(n)) labels.push(n);
+                        return;
+                    }
+                    (n.items || []).forEach(collect);
+                })(node);
+                labels.sort(function(a, b) { return a.y - b.y; });
+                for (var i = 1; i < labels.length; i++) {
+                    var up = labels[i - 1], down = labels[i], apart = down.y - up.y;
+                    if (!(apart > 0.5) || !(Array.isArray(up.text) || Array.isArray(down.text))) continue;
+                    var room = (up.bounds.y2 - up.y) + (down.y - down.bounds.y1) + 4;
+                    if (room > apart + 0.5) need = Math.max(need, room / apart);
+                }
+                return;
+            }
+            (node.items || []).forEach(walk);
+        })(view.scenegraph().root);
+        if (need <= 1) return false;
+        r.tall = (r.tall || 1) * need;
+        r.tallPasses = (r.tallPasses || 0) + 1;
+        reembed(info.budget, true);
+        return true;
+    },
+
+    // A plot node whose category bands are `tall` times as high
+    // (_fitBrokenLabels): its authored height, or the step of its bands
+    // (Vega-Lite's `config.view.discreteHeight`, 20 px by default), times
+    // `tall`. A plot without a nominal or ordinal y keeps its height.
+    _taller: function(node, tall, spec) {
+        if (!(tall > 1) || !node || !this._discreteY(node)) return node;
+        var h = node.height, view = (spec && spec.config && spec.config.view) || {};
+        if (h === undefined) h = view.discreteHeight !== undefined ? view.discreteHeight :
+            {step: typeof view.step === 'number' ? view.step : 20};
+        if (typeof h === 'number') h = Math.ceil(h * tall);
+        else if (h && typeof h === 'object' && typeof h.step === 'number') h = Object.assign({}, h, {step: Math.ceil(h.step * tall)});
+        else return node;
+        return Object.assign({}, node, {height: h});
+    },
+    // Whether a plot node (or one of its layers) maps y to categories.
+    _discreteY: function(node) {
+        var found = false;
+        (function walk(n) {
+            if (found || !n || typeof n !== 'object') return;
+            var y = n.encoding && n.encoding.y;
+            if (y && (y.type === 'nominal' || y.type === 'ordinal')) found = true;
+            (n.layer || []).forEach(walk);
+        })(node);
+        return found;
+    },
+
+    // The most characters a line of a horizontal axis title may keep so
+    // the title fits under its plot, or 0 when no such title overflows. A
+    // title counts when it is wider than its plot and reaches past the frame
+    // on the right, or is what the figure starts with on the left (it then
+    // widens the figure there): a 93-character x title kept a phone's figure
+    // 515 px wide (snag bottom-legend-an-fd567a78). Its lines may be as wide
+    // as the plot can be once the title no longer pushes it: from where the
+    // chrome left of the plot (its y axes, a legend or row headers on the
+    // left) puts its left edge to the frame's right edge, within one facet
+    // cell's computed width and never below the readable minimum, measured
+    // in the title's own px per character. A title breaks as a label does
+    // (_breakable); one already broken counts by its widest line.
+    // A facet's column title counts the same way against the panels it
+    // spans, from the first panel's left edge to the last one's right edge
+    // (their horizontal axes), within their computed widths: the x title
+    // a row of panels shares is drawn once as that title (src/panel_labels.jl),
+    // and a 72-character one kept a phone's figure 414 px wide after its
+    // panels reflowed to one column (snag on-a-phone-one-c-1e3eb131).
+    _titleBreakAt: function(view, info) {
+        var self = this, pad = view.padding(), origin = view.origin(), left = pad.left || 0, need = 0;
+        var right = info.budget - (pad.right || 0), minCell = info.floor || 100, titles = [], chrome = Infinity;
+        var sides = {'row-header': 1, 'row-title': 1, 'row-footer': 1};
+        var heads = [], span = {x1: Infinity, x2: -Infinity};
+        (function walk(node, x) {
+            var mark = node.mark, role = mark && mark.role, b = node.bounds;
+            if (role === 'axis' && (node.orient === 'top' || node.orient === 'bottom')) {
+                var title = null, plot = x + (node.x || 0);
+                (node.items || []).forEach(function(m) {
+                    if (m.role === 'axis-title' && m.items && m.items[0]) title = m.items[0];
+                });
+                if (title && title.bounds && title.opacity !== 0) titles.push({plot: plot, range: node.range || 0, item: title});
+                if (node.range > 0) {
+                    span.x1 = Math.min(span.x1, plot);
+                    span.x2 = Math.max(span.x2, plot + node.range);
+                }
+                return;
+            }
+            if (role === 'column-title' && mark.marktype === 'group') {
+                (function text(n, x) {
+                    var m = n.mark;
+                    if (m && m.role === 'title-text') {
+                        if (n.bounds && n.opacity !== 0) heads.push({x: x, item: n});
+                        return;
+                    }
+                    var g = m && m.marktype === 'group';
+                    (n.items || []).forEach(function(c) { text(c, x + (g ? n.x || 0 : 0)); });
+                })(node, x);
+                return;
+            }
+            if (role === 'axis' || (role === 'legend' && node.orient === 'left') || (mark && sides[mark.role] && mark.marktype === 'group')) {
+                if (b && !b.empty()) chrome = Math.min(chrome, x + b.x1);
+                if (role) return;
+            }
+            var group = mark && mark.marktype === 'group';
+            (node.items || []).forEach(function(child) { walk(child, x + (group ? node.x || 0 : 0)); });
+        })(view.scenegraph().root, left + origin[0]);
+        var count = function(item, x1, x2, plot, range, most) {
+            var lines = [].concat(item.text), text = lines.join(' '), w = x2 - x1;
+            if (!self._breakable(text)) return;
+            if (!(w > range + 1) || !(x2 > right + 1 || x1 < left + 1)) return;
+            var chars = Math.max.apply(null, lines.map(function(l) { return String(l).length; }));
+            var from = left + plot - Math.min(chrome, plot);
+            var room = Math.max(minCell, Math.min(right - from, most || Infinity));
+            var at = Math.max(1, Math.floor(room * chars / w));
+            if (at < chars) need = need ? Math.min(need, at) : at;
+        };
+        titles.forEach(function(t) {
+            count(t.item, t.plot + t.item.bounds.x1, t.plot + t.item.bounds.x2, t.plot, t.range, info.computed);
+        });
+        // The panels at their computed width: a correction may have
+        // narrowed each of a row's columns since.
+        var grow = info.nCols > 0 && info.computed > info.width ? info.nCols * (info.computed - info.width) : 0;
+        if (span.x2 > span.x1) heads.forEach(function(h) {
+            var range = span.x2 - span.x1;
+            count(h.item, h.x + h.item.bounds.x1, h.x + h.item.bounds.x2, span.x1, range, range + grow);
+        });
+        return need;
+    },
+
+    // A title longer than `at` characters as the fewest lines of at most
+    // `at` characters that its spaces allow (a word longer than that keeps a
+    // line of its own), as even as they can be; any other title as it is.
+    _wrapTitle: function(title, at) {
+        if (typeof title !== 'string' || title.length <= at || title.indexOf(' ') < 0) return title;
+        var words = title.split(' ');
+        var fill = function(limit) {
+            var out = [];
+            words.forEach(function(word) {
+                var last = out.length - 1;
+                if (last >= 0 && out[last].length + 1 + word.length <= limit) out[last] += ' ' + word;
+                else out.push(word);
+            });
+            return out;
+        };
+        var n = fill(at).length, lo = 1, hi = at;
+        // The narrowest limit that still needs no more lines evens them out.
+        while (lo < hi) {
+            var mid = Math.floor((lo + hi) / 2);
+            if (fill(mid).length <= n) hi = mid; else lo = mid + 1;
+        }
+        var lines = fill(lo);
+        return lines.length > 1 ? lines : title;
+    },
+
+    // The compile patch for the title remedy: every horizontal axis title
+    // and facet column title that may break (_breakable) and is longer than
+    // the remedy's line length is drawn on lines (_wrapTitle). Vega-Lite
+    // compiles a column title to a group of role `column-title` whose own
+    // `title` it is.
+    // A title that is a signal stays as it is.
+    _titleBreaksPatch: function(id, vg) {
+        var self = this, info = (self._computedWidths || {})[id];
+        var r = info && self._remedyFor(id, 'titleBreak', info.budget);
+        if (!r) return;
+        (function walk(g) {
+            (g.axes || []).forEach(function(a) {
+                if ((a.orient === 'top' || a.orient === 'bottom') && self._breakable(a.title)) a.title = self._wrapTitle(a.title, r.at);
+            });
+            (g.marks || []).forEach(function(m) {
+                if (m.type !== 'group') return;
+                if (m.role === 'column-title' && m.title && self._breakable(m.title.text))
+                    m.title = Object.assign({}, m.title, {text: self._wrapTitle(m.title.text, r.at)});
+                walk(m);
+            });
+        })(vg);
     },
 
     // Whether a view draws any data mark item (axes, legends and titles aside).
@@ -443,8 +1723,9 @@ window.AoV = window.AoV || {
         view.addResizeListener(function() {
             if (self.views[id] !== view) return;
             if (!applying && self._correctedRegime) delete self._correctedRegime[id];
-            self._fitCorrection(id, function(budget) {
-                var sig = self._widthSignal(id, view);
+            // A legend's columns are compiled into the spec: no signal holds them.
+            self._fitCorrection(id, function(budget, legends) {
+                var sig = !legends && self._widthSignal(id, view);
                 if (!sig) return reembed(budget);
                 self._computedWidths[id].width = self._corrections[id].width;
                 applying = true;
@@ -460,6 +1741,8 @@ window.AoV = window.AoV || {
     _widthSignal: function(id, view) {
         var info = (this._computedWidths || {})[id], corr = (this._corrections || {})[id];
         if (!info || !corr || corr.width === undefined || corr.regime !== info.regime) return null;
+        // A plot with an aspect changes its height with its width.
+        if (this._aspectRatio(id, (this._cur[id] || {}).spec)) return null;
         var sig = {top: 'width', facet: 'child_width', inner: 'child_width', encfacet: 'child_width'}[info.kind];
         if (!sig) return null;
         try { return typeof view.signal(sig) === 'number' ? sig : null; } catch (e) { return null; }
@@ -478,15 +1761,19 @@ window.AoV = window.AoV || {
         var inner = (spec.spec && typeof spec.spec === 'object') ? spec.spec : null;
 
         // Collect partition fields from facet config AND sublayer
-        // row/column encodings. Deliberately NOT color: a missing color
-        // value renders as one null group, never an "undefined" panel,
-        // so replicating rows across color values only overpaints
-        // identical geometry.
-        var fields = [];
+        // row/column encodings, and a wrapped (`layout=`) facet's one
+        // field: the operator's `facet.field` or an `encoding.facet`
+        // (snag a-wrapped-facet-b4224030). Deliberately NOT color: a
+        // missing color value renders as one null group, never an
+        // "undefined" panel, so replicating rows across color values only
+        // overpaints identical geometry.
+        var fields = [], self = this;
         var pushField = function(f) {
-            if (f && f.field && fields.indexOf(f.field) === -1) fields.push(f.field);
+            var name = f && self._fieldName(f.field);
+            if (name && fields.indexOf(name) === -1) fields.push(name);
         };
-        if (spec.facet) { pushField(spec.facet.row); pushField(spec.facet.column); }
+        if (spec.facet) { pushField(spec.facet); pushField(spec.facet.row); pushField(spec.facet.column); }
+        if (spec.encoding) pushField(spec.encoding.facet);
         if (spec.hconcat) {
             spec.hconcat.forEach(function(child) {
                 if (!child) return;
@@ -500,7 +1787,7 @@ window.AoV = window.AoV || {
         var layers = inner && inner.layer ? inner.layer : (spec.layer || null);
         if (layers) {
             layers.forEach(function(l) {
-                if (l && l.encoding) { pushField(l.encoding.row); pushField(l.encoding.column); }
+                if (l && l.encoding) { pushField(l.encoding.row); pushField(l.encoding.column); pushField(l.encoding.facet); }
             });
         }
         if (!fields.length) return spec;
@@ -729,7 +2016,7 @@ window.AoV = window.AoV || {
             var mapping = this._pickers[id] ? this._pickers[id]() : this._mappings[id];
             shown = (mapping && this._remappedSpec(id, mapping)) || pristine;
         }
-        var live = (this._liveRows[id] || {}).source_0;
+        var live = (this._liveRows[id] || {})[this._topDataset(pristine)];
         if (live) shown = this._withRibbonGroups(shown, live) || shown;
         this._embed(id, shown, this._embedOpts[id], true);
         this._origSpecs[id] = pristine;
@@ -800,6 +2087,7 @@ window.AoV = window.AoV || {
         if (group && group.classList.contains('aov-ribbon-view')) group.setAttribute('aria-label', text('ribbon_view'));
         buttons.forEach(function(b) {
             b.textContent = text(b.dataset.view);
+            self._nameControl(b, b.textContent);
             if (tip) b.title = tip; else b.removeAttribute('title');
             b.setAttribute('aria-pressed', String(b.dataset.view === st.view));
         });
@@ -905,6 +2193,7 @@ window.AoV = window.AoV || {
         var text = this._texts(buttons[0]);
         buttons.forEach(function(b) {
             b.textContent = text('show_intervals');
+            self._nameControl(b, b.textContent);
             b.setAttribute('aria-pressed', String(!self._intervalsHidden[id]));
         });
     },
@@ -986,10 +2275,10 @@ window.AoV = window.AoV || {
         }
     },
     // What a data URL's load returned, with any GeoJSON polygons rewound: a
-    // JSON dataset arrives parsed (Vega asks the fetch for JSON), a file read
-    // or another format as text. Text with no polygon type, and text that is
-    // not JSON (a CSV, say), comes back as it was, for Vega to read in the
-    // dataset's own format.
+    // JSON dataset arrives parsed (`_asResponse`), a file read or another
+    // format as text. Text with no polygon type, and text that is not JSON (a
+    // CSV, say), comes back as it was, for Vega to read in the dataset's own
+    // format.
     _rewindLoaded: function(loaded) {
         if (loaded && typeof loaded === 'object') { this._rewindGeoJSON(loaded); return loaded; }
         if (typeof loaded !== 'string' || !/"(Multi)?Polygon"/.test(loaded)) return loaded;
@@ -1000,16 +2289,83 @@ window.AoV = window.AoV || {
     // The embed options with a loader that rewinds what it loads: the page's
     // own loader (a Vega loader, or loader options) or Vega's default. A data
     // URL a saved card carries (`_preload`) is answered from the card itself.
+    //
+    // One load per address and page (snag `geoshape-url-par-afecfe2d`). An
+    // address names one set of rows or one geometry (aov-use §2a), so every
+    // layer and figure that names it, and every re-embed of a plot, shares
+    // the first load's fetch, parse and rewind. Before, each view's dataset
+    // fetched it again: the HTTP cache, when it had the file, saved only the
+    // transfer, and each copy was parsed twice and rewound (three choropleths
+    // of three layers on a 1.5 MB boundary file: 6 loads to draw them, 8
+    // after one switch of the map shown, 0.25 s of parsing and rewinding).
+    // A failed load is forgotten, so the next embed asks again. A page's own
+    // loader without `sanitize` loads each time, as before: there is no
+    // address to share by.
+    _loads: {},
     _withGeoLoader: function(opts) {
         var self = this, given = opts.loader;
         var base = given && typeof given.load === 'function' ? given : vega.loader(given);
         var loader = Object.create(base);
         loader.load = function(uri, options) {
-            var loading = Object.prototype.hasOwnProperty.call(self._preloaded, uri) ?
-                Promise.resolve(self._preloaded[uri]) : base.load.call(this, uri, options);
-            return loading.then(function(loaded) { return self._rewindLoaded(loaded); });
+            var that = this, response = (options && options.response) || 'text';
+            var load = function() {
+                var loading = Object.prototype.hasOwnProperty.call(self._preloaded, uri) ?
+                    Promise.resolve(self._preloaded[uri]) : base.load.call(that, uri, options);
+                return loading.then(function(loaded) { return self._rewindLoaded(self._asResponse(loaded, response)); });
+            };
+            if (typeof base.sanitize !== 'function') return load();
+            return Promise.resolve(base.sanitize(uri, options)).then(function(address) {
+                var key = response + ' ' + address.href;
+                var entry = self._loads[key];
+                if (!entry) {
+                    entry = self._loads[key] = load();
+                    entry.catch(function() { if (self._loads[key] === entry) delete self._loads[key]; });
+                }
+                // Each view takes its copy in a task of its own, as each took
+                // its own load's answer before: handed over in one go, every
+                // view waiting on the address would draw in one long task
+                // (0.6-0.7 s for the three maps above, against 0.5 s each).
+                return entry.then(function(loaded) {
+                    return new Promise(function(resolve) {
+                        setTimeout(function() { resolve(self._loadedCopy(loaded)); }, 0);
+                    });
+                });
+            });
         };
         return Object.assign({}, opts, {loader: loader});
+    },
+    // The text a load answered for a dataset Vega reads as JSON, parsed here
+    // once. Vega asks for `response: 'json'`, but its loader passes `http`
+    // only, not `response`, to the fetch, so a fetched file arrives as text
+    // too, as a saved card's does; before, the rewind parsed that text and
+    // Vega parsed it again, in every view. Text that is not JSON stays text,
+    // for Vega to report as it did.
+    _asResponse: function(loaded, response) {
+        if (response !== 'json' || typeof loaded !== 'string') return loaded;
+        try { return JSON.parse(loaded); } catch (e) { return loaded; }
+    },
+    // Each load's own copy of what its address answered. Vega writes into
+    // the objects of a dataset (each tuple's id, the fields a transform
+    // computes), so two views, or two datasets of one view, must not hold
+    // the same objects: every object and array is new, except a GeoJSON
+    // geometry's `coordinates`, the bulk of a boundary file, which Vega and
+    // d3-geo only read and the load rewound once before any copy. Text (a
+    // CSV) and binary data are read whole, never written, and pass as they
+    // are. On the 1.5 MB file above, a copy takes about 1 ms in Chrome where
+    // each load's two parses and rewind took about 30 ms.
+    _loadedCopy: function(x) {
+        if (Array.isArray(x)) {
+            var a = new Array(x.length);
+            for (var i = 0; i < x.length; i++) a[i] = this._loadedCopy(x[i]);
+            return a;
+        }
+        if (!x || typeof x !== 'object' || Object.getPrototypeOf(x) !== Object.prototype) return x;
+        var out = {}, keys = Object.keys(x), geometry = typeof x.type === 'string';
+        for (var j = 0; j < keys.length; j++) {
+            var k = keys[j], v = x[k];
+            out[k] = geometry && k === 'coordinates' && Array.isArray(v) ? v : this._loadedCopy(v);
+        }
+        return out;
     },
 
     // Data URL → the text it answered, for a page with no server to ask: a
@@ -1148,6 +2504,24 @@ window.AoV = window.AoV || {
         if (cap !== undefined && cap !== null && isFinite(cap) && spec.width === 'container' && el) {
             el.style.maxWidth = cap + 'px';
         }
+    },
+
+    // The drawing keeps the size Vega draws it at. A page rule that limits a
+    // canvas or svg box (`.card canvas { max-width: 100% }`, or a CSS reset's
+    // `canvas, svg { max-width: 100% }`) outranks the width Vega writes on
+    // its drawing: the box stops at the frame, Vega still draws the whole
+    // figure into it, squeezed, and the fit (_fitCorrection, _rowChanged),
+    // which measures that box, finds nothing to narrow (snag
+    // render-portfolio-7f2798e5: a 478 px figure squeezed into a 455 px box).
+    // Limits written on the drawing itself outrank every page rule that is
+    // not `!important`, so the figure is fitted to its frame, or scrolls in
+    // it (.aov-plot-area) where it cannot fit, as on any other page. Written
+    // at each embed, on the drawing vega-embed has just made.
+    _keepDrawingSize: function(el) {
+        var drawing = el && el.querySelector('canvas.marks, svg.marks');
+        if (!drawing) return;
+        drawing.style.maxWidth = 'none';
+        drawing.style.maxHeight = 'none';
     },
 
     // An htmx swap that brings a plot element in under the id of one it
@@ -1294,13 +2668,13 @@ window.AoV = window.AoV || {
         // field of a merged legend uses Vega-Lite's own legend-entry test.
         function legendTest(s, tested) {
             var name = selName(s), bound = legends[s].fields[0];
-            var valid = tested.map(function(f) { return 'isValid(datum[' + JSON.stringify(f) + '])'; });
+            var valid = tested.map(function(f) { return 'isValid(datum[' + JSON.stringify(self._fieldName(f)) + '])'; });
             var selected = name + '[' + JSON.stringify(bound) + ']';
             return {or:[valid.length === 1 ? '!' + valid[0] : '!(' + valid.join(' || ') + ')'].concat(
                 tested.map(function(f) {
                     return f === bound ? {param:name, empty:true} :
                         '!length(data(' + JSON.stringify(name + '_store') + ')) || (' + selected +
-                        ' && indexof(' + selected + ', datum[' + JSON.stringify(f) + ']) >= 0)';
+                        ' && indexof(' + selected + ', datum[' + JSON.stringify(self._fieldName(f)) + ']) >= 0)';
                 }))};
         }
         function hasField(v, field) {
@@ -1313,7 +2687,7 @@ window.AoV = window.AoV || {
             var rows = info.data && info.data.values || [];
             function carries(f) {
                 return hasField(info.encoding, f) || rows.some(function(r) {
-                    return Object.prototype.hasOwnProperty.call(r, f);
+                    return Object.prototype.hasOwnProperty.call(r, self._fieldName(f));
                 });
             }
             // A unit coloured by a legend's field answers to that field alone.
@@ -1329,7 +2703,7 @@ window.AoV = window.AoV || {
             u.encoding = enc;
             var meta = {params:[], dimmed:false, filtered:false,
                 opacity:enc.opacity === undefined ? null : enc.opacity,
-                transform:u.transform || []};
+                transform:[]};
             u._aovLegend = meta;
             var color = enc.color;
             if (mode === 'filter' && color && color.field && color.scale !== null &&
@@ -1337,7 +2711,7 @@ window.AoV = window.AoV || {
                 var domain = [];
                 units.forEach(function(peer) {
                     (peer.data && peer.data.values || []).forEach(function(row) {
-                        var value = row[color.field];
+                        var value = row[self._fieldName(color.field)];
                         if (value !== undefined && value !== null && domain.indexOf(value) === -1) domain.push(value);
                     });
                 });
@@ -1355,6 +2729,7 @@ window.AoV = window.AoV || {
             });
             var predicate = {and:tests.map(function(t) { return legendTest(t.scope, t.fields); })};
             if (mode === 'filter') {
+                meta.transform = u.transform || [];
                 meta.filtered = true;
                 u.transform = meta.transform.concat([{filter:predicate}]);
             } else {
@@ -1466,6 +2841,10 @@ window.AoV = window.AoV || {
         // through doEmbed, not here, and keep it.
         if (self._corrections) delete self._corrections[id];
         if (self._correctedRegime) delete self._correctedRegime[id];
+        delete self._legendFits[id];
+        delete self._fitRemedies[id];
+        delete self._dataAspects[id];
+        delete self._bandFloors[id];
         // The element this plot lives in (disposeWithin matches on it) and
         // this embed's ownership token: resize/fit re-embeds scheduled by an
         // earlier embed of the id check it and do nothing once superseded.
@@ -1509,27 +2888,42 @@ window.AoV = window.AoV || {
                 return Promise.resolve(done).catch(function(err) { self._renderError(id, el, tok, err); });
             });
         };
+        // The spec and embed options of a drawing of the current spec at
+        // `budget`, in the colours of the plot element, or of `look`: the
+        // light stand-in a light image of a plot on a dark page takes its
+        // colours from (_lightImageURL). A drawing for `look` leaves the
+        // plot's sizing record and its theme key as they were.
+        var build = function(budget, plan, look) {
+            var widths = self._computedWidths || {}, sized = widths[id], unmeasured = self._unmeasured[id];
+            var s = self._withDescription(el, self._bindDodge(self._capTicks(id, self._withSelected(id, self._withSelect(id, self._withHighlight(id, self._withIntervals(id, self._applyResponsiveWidth(id, JSON.parse(JSON.stringify(cur.spec)), budget))))))));
+            if (look) {
+                if (sized === undefined) delete widths[id]; else widths[id] = sized;
+                if (unmeasured === undefined) delete self._unmeasured[id]; else self._unmeasured[id] = unmeasured;
+            }
+            return {spec: s, opts: self._withFrame(id, self._themedOpts(id, s, opts, look), plan)};
+        };
         var embedNow = function(budget, plan) {
             // Superseded by a newer embed of this id, or disposed: a resize or
             // fit re-embed scheduled earlier must not resurrect the old spec.
             if (self._embedTok[id] !== tok) return Promise.resolve();
-            var s = self._withDescription(el, self._bindDodge(self._capTicks(id, self._withSelected(id, self._withSelect(id, self._withHighlight(id, self._withIntervals(id, self._applyResponsiveWidth(id, JSON.parse(JSON.stringify(cur.spec)), budget))))))));
             // Host theme, read now: a theme change re-runs this embed.
-            var embedOpts = self._withFrame(id, self._themedOpts(id, s, opts), plan);
+            var built = build(budget, plan, null), s = built.spec, embedOpts = built.opts;
+            // The same drawing in other colours, for the image download.
+            var again = function(look) { return build(budget, plan, look); };
             var fonts = self._fontsPending((s.config && s.config.font) || (embedOpts.config && embedOpts.config.font));
             // Per-panel axis titles (src/panel_labels.jl): the tooltip names
             // each panel's title, through a handler vega-embed installs
             // before the view first draws (setting one later resets the
             // renderer). Other plots embed as before, in the same tick.
             var labels = self._panelLabelsOf(s);
-            var draw = !labels ? function() { return render(s, embedOpts); } : function() {
+            var draw = !labels ? function() { return render(s, embedOpts, again); } : function() {
                 return self._tooltipHandler(embedOpts.tooltip).then(function(base) {
-                    return render(s, base ? Object.assign({}, embedOpts, {tooltip: self._panelTooltip(base, labels)}) : embedOpts);
+                    return render(s, base ? Object.assign({}, embedOpts, {tooltip: self._panelTooltip(base, labels)}) : embedOpts, again);
                 });
             };
             return fonts ? fonts.then(draw) : draw();
         };
-        var render = function(s, embedOpts) {
+        var render = function(s, embedOpts, again) {
             // Superseded while its font loaded.
             if (self._embedTok[id] !== tok) return Promise.resolve();
             // Replace (not leak) the previous view
@@ -1564,9 +2958,12 @@ window.AoV = window.AoV || {
                     return result;
                 }
                 self._results[id] = result;
+                self._redraws[id] = again;
                 var notice = el && el.querySelector('.aov-render-error');
                 if (notice) notice.remove();
                 var view = self.views[id] = result.view;
+                // Before anything measures it (_fitAspect, _fitCorrection).
+                self._keepDrawingSize(self._elOf(id));
                 (self._signals[id] || []).forEach(function(sig) {
                     self._attachSignal(view, sig.signal, sig.callback);
                 });
@@ -1588,7 +2985,8 @@ window.AoV = window.AoV || {
                 // embed a newer spec has superseded before it resolved: its
                 // correction would describe the old chrome and be read by
                 // the newer spec's first render.
-                if (self._embedTok[id] === tok) self._fitCorrection(id, function(budget) { doEmbed(budget); });
+                if (self._embedTok[id] === tok && !self._fitAspect(id, view, function(budget) { doEmbed(budget); }))
+                    self._fitCorrection(id, function(budget) { doEmbed(budget); });
                 self._refitOnRelayout(id, view, function(budget) { doEmbed(budget); });
                 self._watchScrollFrame(id);
                 self._syncCsvEntries(id);
@@ -1631,7 +3029,7 @@ window.AoV = window.AoV || {
     // coalesced.
     _observeResize: function(id, spec) {
         var self = this;
-        if (spec._aov || self._fitSized(spec)) {
+        if (spec._aov || self._fitSized(spec) || self._reflowRow(spec)) {
             var el = self._elOf(id);
             if (el && el.parentElement && window.ResizeObserver) {
                 var timer = null;
@@ -1641,13 +3039,18 @@ window.AoV = window.AoV || {
                     if (self._measurableAgain(id, el)) {
                         lastWidth = newWidth;
                         clearTimeout(timer);
-                        self._resizeReembed(id);
+                        // Re-embedding replaces the drawing synchronously, changing
+                        // the observed container's height mid-delivery and firing a
+                        // `ResizeObserver loop completed with undelivered
+                        // notifications` error event. A 0 ms task runs right after
+                        // the pass completes, still without the 200 ms debounce.
+                        timer = setTimeout(function() { if (self._observers[id] === ro) self._resizeReembed(id); }, 0);
                         return;
                     }
                     if (newWidth === lastWidth || newWidth < 50) return;
                     lastWidth = newWidth;
                     clearTimeout(timer);
-                    timer = setTimeout(function() { self._resizeReembed(id); }, 200);
+                    timer = setTimeout(function() { if (self._observers[id] === ro) self._resizeReembed(id); }, 200);
                 });
                 ro.observe(el.parentElement);
                 // Clean up on element removal
@@ -1693,9 +3096,12 @@ window.AoV = window.AoV || {
     },
     // A frame is a named tab stop while it scrolls, and no stop otherwise.
     _syncFrameStop: function(frame, name) {
-        // Within 2 px is no scrolling to speak of (the tolerance of
-        // _fitCorrection). The computed overflow keeps a frame on a page
-        // without aov.css, which does not scroll, out of the tab order.
+        // Within 2 px is no scrolling to speak of: a tab stop or a faded edge
+        // for so little travel would only cut the drawing's edge. (A fitted
+        // figure is corrected until it fits; this is for an authored width or
+        // a figure whose overflow narrowing cannot remove.) The computed
+        // overflow keeps a frame on a page without aov.css, which does not
+        // scroll, out of the tab order.
         var style = getComputedStyle(frame);
         var scrolls = function(overflow, over) { return (overflow === 'auto' || overflow === 'scroll') && over > 2; };
         if (scrolls(style.overflowX, frame.scrollWidth - frame.clientWidth) ||
@@ -1708,6 +3114,31 @@ window.AoV = window.AoV || {
             frame.removeAttribute('role');
             frame.removeAttribute('aria-label');
         }
+        this._syncFrameEdges(frame);
+    },
+    // The edges a sideways-scrolling frame continues past, as its
+    // `data-aov-continues` ("left", "right" or "left right"; none while it
+    // fits), which aov.css fades: a touch screen or an overlay scrollbar shows
+    // no scrollbar until the reader scrolls. The frame's own scroll listener
+    // keeps it current; it holds the frame, never a view.
+    _syncFrameEdges: function(frame) {
+        var self = this;
+        if (!frame._aovEdges) {
+            frame._aovEdges = true;
+            frame.addEventListener('scroll', function() { self._syncFrameEdges(frame); }, {passive: true});
+        }
+        var style = getComputedStyle(frame), over = frame.scrollWidth - frame.clientWidth, edges = [];
+        if ((style.overflowX === 'auto' || style.overflowX === 'scroll') && over > 2) {
+            // scrollLeft runs from 0 at the start to `over` left to right, and
+            // to -`over` right to left; within 1 px is the edge itself.
+            var rtl = style.direction === 'rtl', s = Math.abs(frame.scrollLeft);
+            var before = s > 1, after = s < over - 1;
+            if (rtl ? after : before) edges.push('left');
+            if (rtl ? before : after) edges.push('right');
+        }
+        var value = edges.join(' ');
+        if (!value) frame.removeAttribute('data-aov-continues');
+        else if (frame.getAttribute('data-aov-continues') !== value) frame.setAttribute('data-aov-continues', value);
     },
     // A plot in a captioned figure is named by the figure's text alternative
     // (`data-aov-description`, written by `with_plot_caption`: its `alt`, or
@@ -1729,6 +3160,43 @@ window.AoV = window.AoV || {
         var caption = figure && figure.querySelector('figcaption .caption-header strong');
         return caption && caption.textContent.trim();
     },
+    // --- The accessible names of a figure's controls ---
+    // A page of several figures shows the same controls on each, so a screen
+    // reader listing the page's buttons could not tell which figure a "Show
+    // intervals" or "Reset zoom" acts on (snag aov-figure-chrom-1490d03d). A
+    // control the runtime adds to a figure is named "<its words>: <the
+    // figure's name>", its words without the symbols that decorate them, as
+    // `with_plot_caption` names the controls Julia draws. LOCKSTEP:
+    // `_control_words` and `_control_label` in src/caption_actions.jl.
+    _CONTROL_DECORATION: /^[\s\p{S}\uFE0E\uFE0F\u200D]+|[\s\p{S}\uFE0E\uFE0F\u200D]+$/gu,
+    // A control's words without spaces, symbols ("⬇", "▾") or emoji joiners
+    // at either end; words of symbols alone stay as they are.
+    _controlWords: function(word) {
+        word = String(word);
+        return word.replace(this._CONTROL_DECORATION, '') || word;
+    },
+    // The name of a control showing `word` in a figure named `name`, or null
+    // when that is just its own text.
+    _controlLabel: function(word, name) {
+        var words = this._controlWords(word);
+        if (name && name.trim()) return words + ': ' + name.trim();
+        return words === String(word) ? null : words;
+    },
+    // The name of the figure around `el`: its `data-aov-name`, which
+    // `with_plot_caption` writes (the caption's title, else the figure's
+    // alt or short summary), else its caption's title.
+    _figureName: function(el) {
+        var named = el.closest('[data-aov-name]');
+        return named ? named.getAttribute('data-aov-name') : this._captionTitle(el);
+    },
+    // Names control `b`, which is in the page and shows `word`. A control
+    // whose text is not its words (the frame player's ▶) keeps `word` as its
+    // name; one that would only repeat its own text has none.
+    _nameControl: function(b, word) {
+        var label = this._controlLabel(word, this._figureName(b));
+        if (label === null && b.textContent !== String(word)) label = String(word);
+        if (label === null) b.removeAttribute('aria-label'); else b.setAttribute('aria-label', label);
+    },
     // "Scrollable plot", then what the reader knows the plot by: its caption's
     // title, or else the spec's own title.
     _scrollFrameName: function(id, area) {
@@ -1745,16 +3213,37 @@ window.AoV = window.AoV || {
     // A plot's container changed width: re-embed it at the new width when it is
     // container-sized. A fixed-width plot is left alone — a re-embed would only
     // replace its view and drop its legend selection — unless it is an
-    // auto-wrapped facet whose row now fits a different number of panels.
+    // auto-wrapped facet whose row now fits a different number of panels, or
+    // a panel row that reflows differently at the new width (_rowChanged).
     // Reads the current spec, so a remap can turn a plot responsive or back.
     // Returns whether it re-embedded.
     _resizeReembed: function(id) {
         var cur = this._cur[id], again = this._reembeds[id];
         if (!cur || !again) return false;
         if (!this._fitSized(cur.spec) &&
-            !(this._autoColumns(cur.spec) && this._wrapChanged(id, cur.spec))) return false;
+            !(this._autoColumns(cur.spec) && this._wrapChanged(id, cur.spec)) &&
+            !this._rowChanged(id, cur.spec)) return false;
         again();
         return true;
+    },
+
+    // Whether a panel row of authored widths (_reflowRow) must be drawn
+    // again at its container's width: it reflows there and did not, or into
+    // another count; it reflowed and need not there (a wider frame tries
+    // the authored row again); or its authored row now runs past the frame.
+    // Not while the container offers no width.
+    _rowChanged: function(id, spec) {
+        var row = this._reflowRow(spec), el = this._elOf(id);
+        var budget = row && el ? this._sizingBudget(el, spec) : null;
+        if (budget === null) return false;
+        var info = (this._computedWidths || {})[id];
+        if (!info) return true;
+        var reflowed = info.kind === 'wrap';
+        if (this._remedyFor(id, 'reflow', budget))
+            return !reflowed || this._wrapColumns(this._reflowed(spec, row), budget, false) !== info.estimate;
+        if (reflowed) return true;
+        var drawing = el.querySelector('canvas.marks, svg.marks');
+        return !!drawing && drawing.clientWidth > budget + 2;
     },
 
     // Whether an auto-wrapped facet with authored panel widths would now wrap
@@ -1873,6 +3362,11 @@ window.AoV = window.AoV || {
     // and look (_hostLook). Alphas reproduce Vega's defaults for black text
     // on white (domain and ticks #888, grid and view frame #ddd), so a
     // light page renders as before apart from the transparent background.
+    // Non-colour legends beside a colour encoding (`shape`, `size`,
+    // `opacity`, `strokeDash`, `strokeWidth`) take `text` through
+    // `symbolBaseFillColor` (baked by Vega-Lite into filled marks' non-fill
+    // legends, then stripped in `_themedOpts` so Vega keeps its transparent
+    // base fill on stroke-only legends) and `symbolBaseStrokeColor`.
     // On a dark page (light text) the default categorical range and the
     // default mark colour take _darkCategory; a page's `--aov-category`
     // replaces that range as on a light page.
@@ -1884,7 +3378,7 @@ window.AoV = window.AoV || {
             background: 'transparent',
             title: {color: text, subtitleColor: soft},
             axis: {labelColor: text, titleColor: text, domainColor: soft, tickColor: soft, gridColor: faint},
-            legend: {labelColor: text, titleColor: text},
+            legend: {labelColor: text, titleColor: text, symbolBaseFillColor: text, symbolBaseStrokeColor: text},
             header: {labelColor: text, titleColor: text},
             view: {stroke: faint},
             text: {color: text},
@@ -1911,8 +3405,10 @@ window.AoV = window.AoV || {
     // `light-dark()` resolve where the plot sits. Each row: property,
     // config group, config key, and the group's settings that `none`
     // applies (the part leaves the plot).
-    // `--aov-category` (a comma-separated colour list) is the default
-    // categorical range: explicit scale ranges and mark colours keep theirs.
+    // `--aov-category` and `--aov-diverging` (comma-separated colour lists,
+    // _HOST_RANGES) are the default categorical range and the range of a
+    // diverging scale (`scales(Color=(; mid))` without a `colormap`): explicit
+    // scale ranges, schemes and mark colours keep theirs.
     // LOCKSTEP: the property table in `vega_head`'s docstring
     // (src/js_runtime.jl) and test/host_look.js.
     _HOST_LOOK: [
@@ -1926,6 +3422,13 @@ window.AoV = window.AoV || {
         ['--aov-legend-title-color', 'legend', 'titleColor'],
         ['--aov-header-label-color', 'header', 'labelColor'],
         ['--aov-header-title-color', 'header', 'titleColor']
+    ],
+    // Colour-list properties, each the Vega-Lite config range it sets, and the
+    // fewest colours it takes (a diverging range interpolates from its low
+    // colour through its middle one to its high one).
+    _HOST_RANGES: [
+        ['--aov-category', 'category', 1],
+        ['--aov-diverging', 'diverging', 2]
     ],
     _hostLook: function(cfg, el, cs) {
         var probe = null;
@@ -1954,16 +3457,21 @@ window.AoV = window.AoV || {
                 var color = computed('color', v);
                 if (color) cfg[p[1]][p[2]] = color; else invalid(p[0], v, 'a CSS colour');
             });
-            var cat = cs.getPropertyValue('--aov-category').trim();
-            if (cat) {
-                var colors = this._splitTopLevel(cat).map(function(v) {
+            var self = this;
+            this._HOST_RANGES.forEach(function(p) {
+                var list = cs.getPropertyValue(p[0]).trim();
+                if (!list) return;
+                var colors = self._splitTopLevel(list).map(function(v) {
                     var color = computed('color', v);
-                    if (!color) invalid('--aov-category', v, 'a CSS colour');
+                    if (!color) invalid(p[0], v, 'a CSS colour');
                     return color;
                 });
+                if (colors.length < p[2]) { invalid(p[0], list, 'a list of at least ' + p[2] + ' CSS colours'); return; }
                 // A palette with a hole would shift every later category's colour.
-                if (colors.length && colors.every(Boolean)) cfg.range = {category: colors};
-            }
+                if (!colors.every(Boolean)) return;
+                cfg.range = Object.assign({}, cfg.range);
+                cfg.range[p[1]] = colors;
+            });
         } finally {
             if (probe) probe.remove();
         }
@@ -2132,19 +3640,52 @@ window.AoV = window.AoV || {
         }, this);
         return out;
     },
-    _themedOpts: function(id, spec, opts) {
-        if (!this._themeOn(spec)) { delete this._themeKeys[id]; return opts; }
-        var el = this._elOf(id);
-        var cfg = this.hostThemeConfig(el), tip = this._tooltipTheme(el);
-        this._themeKeys[id] = this._themeKey(cfg, tip);
+    // Strip the host theme's `symbolBaseFillColor` from the compiled Vega
+    // config unless the spec or embed options authored it. Vega-Lite has
+    // already baked it into filled marks' non-fill legends
+    // (`encode.symbols.update.fill`), where Vega-Lite otherwise hardcodes
+    // `"black"`, while Vega applies the config key to every legend without a
+    // `fill` scale — including stroke legends (`Lines`, `Rule`,
+    // `symbolType: "circle"`), which must keep Vega's `"transparent"` fill.
+    _stripHostLegendBaseFill: function(vg, color) {
+        if (vg && vg.config && vg.config.legend && vg.config.legend.symbolBaseFillColor === color) {
+            delete vg.config.legend.symbolBaseFillColor;
+        }
+        return vg;
+    },
+    _isVegaSpec: function(spec, opts) {
+        return (opts && opts.mode === 'vega') ||
+            Boolean(spec && typeof spec.$schema === 'string' && /\/schema\/vega\/v/.test(spec.$schema));
+    },
+    // With `look`, an element an image takes its colours from instead of
+    // the plot element (_lightImageURL): the plot's theme key stays, and an
+    // image has no tooltip.
+    _themedOpts: function(id, spec, opts, look) {
+        if (!this._themeOn(spec)) { if (!look) delete this._themeKeys[id]; return opts; }
+        var el = look || this._elOf(id);
+        var cfg = this.hostThemeConfig(el), tip = look ? null : this._tooltipTheme(el);
+        if (!look) this._themeKeys[id] = this._themeKey(cfg, tip);
         // Resolve neutral config colours for both SVG and canvas. Keep
         // authored colours and caller-owned options intact; each render
         // reads currentColor again from its host.
         var own = this._configInk(opts.config, cfg.title.color);
         if (spec.config) spec.config = this._configInk(spec.config, cfg.title.color);
         this._hostInk(spec, cfg, el, this._deepMerge(own || {}, spec.config));
+        var ownBaseFill = Boolean((own && own.legend && own.legend.symbolBaseFillColor !== undefined) ||
+            (spec.config && spec.config.legend && spec.config.legend.symbolBaseFillColor !== undefined));
+        var baseFill = cfg.legend.symbolBaseFillColor;
+        var isVega = this._isVegaSpec(spec, opts);
+        if (isVega) delete cfg.legend.symbolBaseFillColor;
         var themed = Object.assign({}, opts, {config: this._deepMerge(cfg, own)});
-        if (opts.tooltip === undefined) themed.tooltip = {theme: tip};
+        if (!ownBaseFill && !isVega) {
+            var self = this, prevPatch = themed.patch;
+            themed.patch = function(vg) {
+                if (typeof prevPatch === 'function') vg = prevPatch(vg);
+                return self._stripHostLegendBaseFill(vg, baseFill);
+            };
+        }
+        if (look) themed.tooltip = false;
+        else if (opts.tooltip === undefined) themed.tooltip = {theme: tip};
         return themed;
     },
     // What a themed drawing depends on: its config and its tooltip's look.
@@ -2461,31 +4002,28 @@ window.AoV = window.AoV || {
         this._pending[id].push(fn);
     },
 
-    updateData: function(id, data, name) {
-        name = name || 'source_0';
+    updateData: function(id, data, given) {
         data = this._rowsFromColumns(data);
         var self = this;
         this.whenReady(id, function(view) {
+            var name = self._datasetName(id, given);
             if (self._refuseFramed('updateData', id) ||
                     self._refuseRawRows('updateData', id, view, name, data)) return;
-            self._applyRows(id, view, name, data,
-                vega.changeset().remove(function() { return true; }).insert(data));
+            self._applyRows(id, view, name, data, null);
         });
     },
 
-    appendData: function(id, data, name, maxRows) {
-        name = name || 'source_0';
+    appendData: function(id, data, given, maxRows) {
         data = this._rowsFromColumns(data);
         var self = this;
         this.whenReady(id, function(view) {
+            var name = self._datasetName(id, given);
             if (self._refuseFramed('appendData', id) ||
                     self._refuseRawRows('appendData', id, view, name, data)) return;
             var rows = self._currentRows(id, name).concat(data);
             var trimmed = maxRows && rows.length > maxRows;
             if (trimmed) rows = rows.slice(rows.length - maxRows);
-            self._applyRows(id, view, name, rows, trimmed ?
-                vega.changeset().remove(function() { return true; }).insert(rows) :
-                vega.changeset().insert(data));
+            self._applyRows(id, view, name, rows, trimmed ? null : vega.changeset().insert(data));
         });
     },
 
@@ -2582,11 +4120,11 @@ window.AoV = window.AoV || {
     _hasKeyFields: function(row, fields) {
         return fields.every(function(f) { return Object.prototype.hasOwnProperty.call(row, f); });
     },
-    replaceData: function(id, data, key, name) {
-        name = name || 'source_0';
+    replaceData: function(id, data, key, given) {
         data = this._rowsFromColumns(data);
         var self = this, fields = [].concat(key);
         this.whenReady(id, function(view) {
+            var name = self._datasetName(id, given);
             if (self._refuseFramed('replaceData', id) ||
                     self._refuseRawRows('replaceData', id, view, name, data)) return;
             var keys = new Set(data.map(function(r) { return self._keyToken(r, fields); }));
@@ -2602,10 +4140,10 @@ window.AoV = window.AoV || {
     // Remove one explicitly named group without shipping replacement rows.
     // A missing key field is an error instead of a silent no-op (which would
     // be easy to mistake for a successful removal from a lowered dataset).
-    removeData: function(id, values, key, name) {
-        name = name || 'source_0';
+    removeData: function(id, values, key, given) {
         var self = this, fields = [].concat(key), token = JSON.stringify(values);
         this.whenReady(id, function(view) {
+            var name = self._datasetName(id, given);
             if (self._refuseFramed('removeData', id)) return;
             var current = self._currentRows(id, name);
             if (current.length && !current.some(function(r) { return self._hasKeyFields(r, fields); })) {
@@ -2622,6 +4160,22 @@ window.AoV = window.AoV || {
         });
     },
 
+    // The name of a spec's top-level dataset: the name a page gave its table
+    // (`data(table; name)`), else Vega-Lite's own `source_0`.
+    _topDataset: function(spec) {
+        var d = spec && spec.data;
+        return (d && typeof d.name === 'string' && d.name) || 'source_0';
+    },
+    // The dataset a data operation addresses. No name, or `source_0`, is
+    // the figure's top-level table under whatever name it carries: one a
+    // page gave it, or one AoV gave an unnamed table whose rows equal a
+    // named table's, so that Vega-Lite keeps the two apart (`_name_tables!`
+    // in src/named_tables.jl). Vega-Lite's `source_0` is then another table.
+    _datasetName: function(id, name) {
+        if (name && name !== 'source_0') return name;
+        return this._topDataset((this._cur[id] || {}).spec);
+    },
+
     // A dataset's rows as the plot shows them: those a data operation set,
     // else the embedded spec's own.
     _currentRows: function(id, name) {
@@ -2632,14 +4186,44 @@ window.AoV = window.AoV || {
     // and apply `changeset`, the same change, to the live view. A coloured
     // ribbon whose rows bring a new colour group re-embeds instead, with
     // that group's layers (_regroupRibbons).
+    // `rows` are the dataset's rows after `changeset`; a null changeset
+    // replaces the dataset's rows with `rows` (`_replacement`).
     _applyRows: function(id, view, name, rows, changeset) {
         var live = this._liveRows[id] = this._liveRows[id] || {};
         live[name] = rows;
         if (!this._regroupRibbons(id, name)) {
-            this._runRelayout(view.change(name, changeset));
+            var cur = this._cur[id];
+            this._runRelayout(view.change(name,
+                changeset || this._replacement(view, name, rows, cur && cur.spec)));
             this._maybeRestoreLegends(id);
+            this._refitLabelAngles(id, view);
         }
         this._dataChanged(id);
+    },
+
+    // The changeset that replaces dataset `name`'s rows with `rows`. Vega
+    // keeps the place of a category that is in the dataset before and after
+    // one pulse, so a scale drawn in the rows' order (`"sort": null`, which
+    // `presorted` lowers to) would keep the old order of categories that
+    // new rows only reorder. A plot of `spec` with such a scale first empties
+    // the dataset in a pulse of its own: the categories then take the order
+    // the rows bring them in. Both pulses run before the browser paints.
+    _replacement: function(view, name, rows, spec) {
+        var all = function() { return true; };
+        if (this._keepsRowOrder(spec)) view.change(name, vega.changeset().remove(all)).run();
+        return vega.changeset().remove(all).insert(rows);
+    },
+    // Whether a Vega-Lite spec draws a scale in its rows' order: an
+    // encoding or facet field with `"sort": null`. Rows are not searched.
+    _keepsRowOrder: function(spec) {
+        return (function walk(x) {
+            if (!x || typeof x !== 'object') return false;
+            if (Array.isArray(x)) return x.some(walk);
+            if (Object.prototype.hasOwnProperty.call(x, 'sort') && x.sort === null) return true;
+            return Object.keys(x).some(function(k) {
+                return k !== 'data' && k !== 'datasets' && k !== 'values' && walk(x[k]);
+            });
+        })(spec);
     },
 
     // A coloured lineribbon/ribbon draws each colour group as its own
@@ -2648,10 +4232,10 @@ window.AoV = window.AoV || {
     // `_lr_proto` template layers instead. Rows that bring a group with no
     // layers would not be drawn, so re-embed with layers for the groups of
     // the rows. Returns whether it did. Such layers read the plot's
-    // top-level rows, the `source_0` dataset.
+    // top-level rows, the `source_0` dataset (or the name a page gave it).
     _regroupRibbons: function(id, name) {
         var cur = this._cur[id];
-        if (name !== 'source_0' || !cur) return false;
+        if (!cur || name !== this._topDataset(cur.spec)) return false;
         var rows = this._currentRows(id, name);
         var spec = this._withRibbonGroups(cur.spec, rows);
         if (!spec) { this._warnUngrownRibbons(id, cur.spec, rows); return false; }
@@ -2702,8 +4286,10 @@ window.AoV = window.AoV || {
         return runs;
     },
     // The colour groups of `rows` in `field`, in the order the server
-    // emits group layers (sorted).
-    _rowGroups: function(rows, field) {
+    // emits group layers: sorted, or the rows' own order when the colour
+    // is `presorted` (`keepOrder`: its encoding's `sort` is null).
+    _rowGroups: function(rows, field, keepOrder) {
+        field = this._fieldName(field);
         var seen = {}, groups = [];
         rows.forEach(function(r) {
             var v = r && r[field];
@@ -2711,6 +4297,7 @@ window.AoV = window.AoV || {
             var k = JSON.stringify(v);
             if (!seen[k]) { seen[k] = true; groups.push(v); }
         });
+        if (keepOrder) return groups;
         return groups.sort(function(a, b) {
             if (typeof a === 'number' && typeof b === 'number') return a - b;
             a = String(a); b = String(b);
@@ -2750,7 +4337,7 @@ window.AoV = window.AoV || {
                 (byGroup[k] = byGroup[k] || []).push(l);
             });
             if (!proto.length) proto = byGroup[JSON.stringify(runLayers[0]._lr_group)];
-            var prefix = 'datum[' + JSON.stringify(run.field) + '] === ';
+            var prefix = 'datum[' + JSON.stringify(self._fieldName(run.field)) + '] === ';
             proto = proto.map(function(l) {
                 var c = JSON.parse(JSON.stringify(l));
                 delete c.params; delete c._lr_group; delete c._lr_proto;
@@ -2762,7 +4349,8 @@ window.AoV = window.AoV || {
             // Painted by kind, as `_ribbonGroupLayers`: each group's i-th
             // layer (its own, or a new group's copy) for every group, then
             // the (i+1)-th.
-            var groups = self._rowGroups(rows, run.field), own = groups.map(function(g) {
+            var keepOrder = runLayers[0].encoding.color.sort === null;
+            var groups = self._rowGroups(rows, run.field, keepOrder), own = groups.map(function(g) {
                 return byGroup[JSON.stringify(g)] || self._ribbonGroupLayers(proto, run.field, [g]);
             });
             var next = [];
@@ -2787,6 +4375,7 @@ window.AoV = window.AoV || {
     // of `proto[0]` (the outer band), then of `proto[1]`, …, so no group's
     // band covers another group's median line.
     _ribbonGroupLayers: function(proto, field, groups) {
+        field = this._fieldName(field);
         var out = [];
         proto.forEach(function(tl) {
             groups.forEach(function(g) {
@@ -2838,17 +4427,31 @@ window.AoV = window.AoV || {
     _PLACEMENT_CHANNELS: ['x', 'y', 'x2', 'y2', 'theta', 'theta2', 'radius', 'radius2',
         'latitude', 'longitude', 'latitude2', 'longitude2', 'row', 'column', 'facet'],
     _placementFields: function(spec) {
-        var out = {}, channels = this._PLACEMENT_CHANNELS;
+        var out = {}, channels = this._PLACEMENT_CHANNELS, self = this;
         function take(def) {
             (Array.isArray(def) ? def : [def]).forEach(function(d) {
-                if (d && typeof d === 'object' && typeof d.field === 'string') out[d.field] = true;
+                if (d && typeof d === 'object' && typeof d.field === 'string') out[self._fieldName(d.field)] = true;
+            });
+        }
+        function expressionFields(node) {
+            if (!node || typeof node !== 'object') return;
+            if (node.type === 'MemberExpression' && node.object.type === 'Identifier' && node.object.name === 'datum') {
+                var p = node.property;
+                if (!node.computed && p.type === 'Identifier') out[p.name] = true;
+                else if (node.computed && p.type === 'Literal' && typeof p.value === 'string') out[p.value] = true;
+            }
+            Object.keys(node).forEach(function(k) {
+                var v = node[k];
+                if (Array.isArray(v)) v.forEach(expressionFields);
+                else if (v && typeof v === 'object') expressionFields(v);
             });
         }
         (function walk(v, key, inFilter) {
             if (typeof v === 'string') {
                 if (!inFilter) return;
-                var re = /datum(?:\.([A-Za-z_$][\w$]*)|\[\s*(['"])(.*?)\2\s*\])/g, m;
-                while ((m = re.exec(v))) out[m[1] || m[3]] = true;
+                // Vega's parser decodes quoted keys, including quotes and
+                // backslashes, just as the filter that draws the rows does.
+                try { expressionFields(vega.parseExpression(v)); } catch (err) { /* not an expression */ }
             } else if (Array.isArray(v)) {
                 v.forEach(function(x) { walk(x, key, inFilter); });
             } else if (v && typeof v === 'object') {
@@ -3110,10 +4713,16 @@ window.AoV = window.AoV || {
         try { sources.forEach(function(d) { view.data(d.name); }); } catch (e) { return false; }
         ticks.forEach(function(t) { view.signal(t[0], t[1]); });
         var specRows = self._specRows[id] = self._specRows[id] || {};
+        var all = function() { return true; };
+        // A scale in the rows' order: emptied in a pulse of its own first (_replacement).
+        if (self._keepsRowOrder(spec)) {
+            sources.forEach(function(d) { view.change(d.name, vega.changeset().remove(all)); });
+            view.run();
+        }
         sources.forEach(function(d) {
             var rows = d.format ? vega.read(d.values, d.format) : d.values;
             specRows[d.name] = rows;
-            view.change(d.name, vega.changeset().remove(function() { return true; }).insert(rows));
+            view.change(d.name, vega.changeset().remove(all).insert(rows));
         });
         self._runRelayout(view);
         return true;
@@ -3229,6 +4838,119 @@ window.AoV = window.AoV || {
         return vg;
     },
 
+    // A stroke that paints what its fill paints reads the fill scale's domain:
+    // the server ties its scale to the fill's by name, `domainRaw:
+    // domain('<fill scale>')` (`_tie_paint_scales!`, src/paint_scales.jl),
+    // as Vega-Lite names that scale in the spec it lowered. The runtime
+    // compiles specs it rearranged since (a picker remap, rows that bring
+    // ribbon groups), where Vega-Lite can name the fill's scale otherwise, and
+    // Vega stops the whole view on a scale name it does not know. So each tie
+    // is pointed at the scale the stroked mark's fill uses. A remap that
+    // recolours the fill by another field leaves the stroke on its own field:
+    // the tie is dropped, and the stroke reads its own domain as before. A
+    // fill scale out of the stroke scale's reach (defined in a facet's cells
+    // only) drops the tie too, and the stroke takes its fill's encoding.
+    // LOCKSTEP: `_PAINT_TIE` (src/paint_scales.jl).
+    _PAINT_TIE: /^domain\('([A-Za-z0-9_]*)'\)$/,
+    _paintTiePatch: function(vg) {
+        var tie = this._PAINT_TIE, reach = new Map(), done = new Map();
+        // The rule of a channel that reads a scale: the last, after any tests.
+        var scaled = function(rule) {
+            var named = [].concat(rule || []).filter(function(e) { return e && typeof e.scale === 'string'; });
+            return named.length ? named[named.length - 1] : null;
+        };
+        (function walk(group, outer) {
+            var known = Object.assign({}, outer);
+            (group.scales || []).forEach(function(s) { known[s.name] = s; });
+            (group.scales || []).forEach(function(s) { reach.set(s, known); });
+            (group.marks || []).forEach(function(m) {
+                if (m.type === 'group') return walk(m, known);
+                var u = m.encode && m.encode.update, f = u && scaled(u.fill), k = u && scaled(u.stroke);
+                var s = f && k && known[k.scale];
+                if (!s) return;
+                var alike = JSON.stringify(f.field) === JSON.stringify(k.field);
+                if (!done.has(s)) {
+                    var raw = s.domainRaw && typeof s.domainRaw.signal === 'string' ? tie.exec(s.domainRaw.signal) : null;
+                    if (!raw) return;
+                    if (alike && reach.get(s)[f.scale]) {
+                        if (raw[1] !== f.scale) s.domainRaw = {signal: "domain('" + f.scale + "')"};
+                        done.set(s, f.scale);
+                        return;
+                    }
+                    delete s.domainRaw;
+                    done.set(s, null);
+                }
+                // A tie dropped, or taken by another fill's scale: a stroke on
+                // its fill's field paints with the fill's encoding.
+                if (alike && done.get(s) !== f.scale) u.stroke = JSON.parse(JSON.stringify(u.fill));
+            });
+        })(vg, {});
+        return vg;
+    },
+
+    // A continuous scale whose rows all hold one value, v, is widened the
+    // way `sdraw` widens it. Vega keeps the domain [v, v]: it paints every
+    // mark in the colour of the middle of the scheme (all-zero counts read as
+    // "many"), puts v in the middle of its axis, and labels it with six
+    // decimals ('0.000000'), as a span of zero gives its tick format no step.
+    // - A colour (a scale a mark's fill or stroke reads) takes
+    //   AlgebraOfGraphics' `nonsingular_limits`: [0, v] or [v, 0], and [0, 1]
+    //   when v is 0, so the value takes the end of the scheme that zero takes.
+    // - A position (x, y and their companions), and a diverging colour whose
+    //   rows all hold its `mid`, are centred on v as Makie's axis centres a
+    //   singular limit: [v - |v|, v + |v|], and [-1, 1] when v is 0.
+    // A wider domain needs no special labels: its ticks are formatted at
+    // their step. Only a linear scale whose domain comes from the rows is
+    // widened; a domain the figure states (a list, `domainMin`, `domainMax`)
+    // is kept. The widening is a `domainMin`/`domainMax` signal that holds a
+    // value only while the rows hold one, read from a copy of the scale that
+    // keeps its natural domain (`<scale>_aov_natural`, with its `zero` and
+    // `domainMid`), so `updateData` rows re-decide it. A raw domain (the
+    // reader's pan/zoom, a legend zoom, a paint tie) still overrides it.
+    // LOCKSTEP: nonsingular_limits (AlgebraOfGraphics src/algebra/layers.jl),
+    // expandlimits (Makie src/makielayout/blocks/axis.jl).
+    _SINGULAR_POSITION: ['x', 'x2', 'xc', 'y', 'y2', 'yc'],
+    _SINGULAR_PAINT: ['fill', 'stroke'],
+    _singularDomainPatch: function(vg) {
+        var self = this, roles = {};
+        (function walk(g) {
+            (g.marks || []).forEach(function(m) {
+                if (m.type === 'group') walk(m);
+                var u = (m.encode && m.encode.update) || {};
+                [[self._SINGULAR_POSITION, 'position'], [self._SINGULAR_PAINT, 'paint']].forEach(function(r) {
+                    r[0].forEach(function(p) {
+                        [].concat(u[p] || []).forEach(function(e) {
+                            if (e && typeof e.scale === 'string' && !roles[e.scale]) roles[e.scale] = r[1];
+                        });
+                    });
+                });
+            });
+        })(vg);
+        (function walk(g) {
+            if (Array.isArray(g.scales)) g.scales = g.scales.reduce(function(out, s) {
+                var role = roles[s.name], d = s.domain;
+                if (role && (s.type || 'linear') === 'linear' && d && typeof d === 'object' && !Array.isArray(d) &&
+                        !('signal' in d) && s.domainMin == null && s.domainMax == null) {
+                    var natural = {name: s.name + '_aov_natural', type: 'linear', domain: JSON.parse(JSON.stringify(d)), range: [0, 1]};
+                    if ('zero' in s) natural.zero = s.zero;
+                    if (s.domainMid != null) natural.domainMid = s.domainMid;
+                    out.push(natural);
+                    var D = 'domain(' + JSON.stringify(natural.name) + ')', v = D + '[0]';
+                    var one = 'isFinite(' + v + ') && ' + v + ' === peek(' + D + ') ? ';
+                    var centred = role === 'position' || s.domainMid != null;
+                    var lo = centred ? '(' + v + ' === 0 ? -1 : ' + v + ' - abs(' + v + '))' : 'min(' + v + ', 0)';
+                    var hi = centred ? '(' + v + ' === 0 ? 1 : ' + v + ' + abs(' + v + '))' : '(' + v + ' === 0 ? 1 : max(' + v + ', 0))';
+                    s.domainMin = {signal: one + lo + ' : null'};
+                    s.domainMax = {signal: one + hi + ' : null'};
+                }
+                out.push(s);
+                return out;
+            }, []);
+            (g.marks || []).forEach(function(m) { if (m.type === 'group') walk(m); });
+        })(vg);
+        return vg;
+    },
+
     // AoV's automatic pan/zoom (the `grid` selection bound to the scales,
     // `add_auto_interactivity!`) makes Vega-Lite clip every mark of its view
     // to the frame. A plot then drew less than its `vsave` file before anyone
@@ -3262,9 +4984,21 @@ window.AoV = window.AoV || {
     // AoV's automatic zoom selections: the figure's `grid`, and a composition
     // panel's own `grid_p<k>`. LOCKSTEP: `_is_auto_zoom_name` (src/to_vegalite.jl).
     _isZoomSignal: function(name) { return /^grid(_p\d+)?$/.test(name || ''); },
+    // Each zoom selection's field signals, from its object signal: `grid`
+    // updates to {"<field>": grid_<field>, …}. Keyed by what a scale's
+    // domainRaw reads, `grid["<field>"]`, each the field signal's name.
+    _zoomFieldSignals: function(signals) {
+        var self = this, refs = {};
+        (signals || []).forEach(function(s) {
+            if (!self._isZoomSignal(s.name) || typeof s.update !== 'string') return;
+            var re = /("(?:[^"\\]|\\.)*")\s*:\s*([A-Za-z_$][\w$]*)/g, m;
+            while ((m = re.exec(s.update))) refs[s.name + '[' + m[1] + ']'] = m[2];
+        });
+        return refs;
+    },
     _panZoomClip: function(vg) {
         if (vg && (vg.signals || []).some(function(s) { return s.name === 'aov_zoom'; })) {
-            var moved = 'aov_zoom.k !== 1 || aov_zoom.x !== 0 || aov_zoom.y !== 0';
+            var moved = this._MAP_MOVED;
             (function walk(group) {
                 var marks = group.marks || [];
                 var map = marks.some(function(m) {
@@ -3336,15 +5070,8 @@ window.AoV = window.AoV || {
     _CELL_ZOOM: 'aov_cell_zoom',
     _CELL_ZOOM_RESET: 'aov_cell_zoom_reset',
     _facetCellZoom: function(vg) {
-        var self = this, TICK = self._CELL_ZOOM, RESET = self._CELL_ZOOM_RESET, refs = {}, any = false;
-        // Each zoom selection's field signals, from its object signal:
-        // `grid` updates to {"<field>": grid_<field>, …}; keyed by what a
-        // scale's domainRaw reads, `grid["<field>"]`.
-        (vg && vg.signals || []).forEach(function(s) {
-            if (!self._isZoomSignal(s.name) || typeof s.update !== 'string') return;
-            var re = /("(?:[^"\\]|\\.)*")\s*:\s*([A-Za-z_$][\w$]*)/g, m;
-            while ((m = re.exec(s.update))) refs[s.name + '[' + m[1] + ']'] = m[2];
-        });
+        var self = this, TICK = self._CELL_ZOOM, RESET = self._CELL_ZOOM_RESET, any = false;
+        var refs = self._zoomFieldSignals(vg && vg.signals);
         if (!Object.keys(refs).length) return vg;
         (function walk(group) {
             (group.marks || []).forEach(function(m) {
@@ -3558,13 +5285,14 @@ window.AoV = window.AoV || {
     // A panel's key for scale `name`: its name, then each facet value of
     // the cell that defines it. LOCKSTEP: _legendZoomKeyExpr.
     _legendZoomKey: function(name, facet, datum) {
-        var key = name;
-        (facet || []).forEach(function(f) { key += '|' + (datum ? datum[f] : undefined); });
+        var key = name, self = this;
+        (facet || []).forEach(function(f) { key += '|' + (datum ? datum[self._fieldName(f)] : undefined); });
         return key;
     },
     _legendZoomKeyExpr: function(name, facet) {
+        var self = this;
         return [JSON.stringify(name)].concat((facet || []).map(function(f) {
-            return '"|" + parent[' + JSON.stringify(f) + ']';
+            return '"|" + parent[' + JSON.stringify(self._fieldName(f)) + ']';
         })).join(' + ');
     },
     _legendZoomPatch: function(vg) {
@@ -3630,10 +5358,10 @@ window.AoV = window.AoV || {
             var field = null;
             mp.colors.forEach(function(f) { if (field === null && sel[f]) field = f; });
             if (field === null) return;
-            var chosen = sel[field];
+            var chosen = sel[field], getColor = vega.field(field);
             (mark.items || []).forEach(function(item) {
                 var d = item.datum;
-                if (!d || (chosen.length && chosen.indexOf(d[field]) === -1)) return;
+                if (!d || (chosen.length && chosen.indexOf(getColor(d)) === -1)) return;
                 mp.chans.forEach(function(c) {
                     var key = keys[c.scale];
                     if (key === undefined) return;
@@ -3711,27 +5439,45 @@ window.AoV = window.AoV || {
 
     // The raw rows of datasets changed via updateData/appendData are kept per plot, and
     // re-embeds (resize, remapEncoding) compile the spec with them in place of its own.
-    _withLiveRows: function(id, opts, gen, spec) {
+    // An `image` (_lightImageURL) is a second view beside the plot's own:
+    // it takes copies of those rows, because Vega writes its own fields
+    // onto the rows it draws, and records none of the spec's rows.
+    _withLiveRows: function(id, opts, gen, spec, image) {
         var self = this, patch = opts.patch;
         return Object.assign({}, opts, {patch: function(vg) {
             if (typeof patch === 'function') vg = patch(vg);
             self._passiveMarks(vg);
+            self._paintTiePatch(vg);
+            self._singularDomainPatch(vg);
             self._panZoomClip(vg);
+            self._mapWheelPatch(vg);
             self._facetCellZoom(vg);
             if (self._legendClearOn(spec)) self._legendClearPatch(vg, spec);
             if (self._legendZoomOn(spec)) self._legendZoomPatch(vg);
             self._bindTicks(vg);
             // An embed superseded or disposed while compiling still compiles;
-            // it must not re-create the plot's state.
-            if (self._gens[id] !== gen) return vg;
+            // it must not re-create the plot's state. An image is drawn
+            // whole whatever embed runs meanwhile.
+            if (!image && self._gens[id] !== gen) return vg;
+            self._legendColumnsPatch(id, vg);
+            self._labelsUprightPatch(id, vg);
+            self._labelsLevelPatch(id, vg);
+            self._labelBreaksPatch(id, vg);
+            self._legendFramePatch(id, vg);
+            self._titleBreaksPatch(id, vg);
             var zoom = self._mapZooms[id];
             if (zoom) (vg.signals || []).forEach(function(s) { if (s.name === self._AOV_ZOOM) s.value = zoom; });
-            var live = self._liveRows[id] || {}, specRows = self._specRows[id] = {};
+            var live = self._liveRows[id] || {}, specRows = image ? {} : (self._specRows[id] = {});
             (vg.data || []).forEach(function(d) {
                 if (Array.isArray(d.values)) specRows[d.name] = d.values;
-                if (live[d.name]) d.values = live[d.name];
+                var rows = live[d.name];
+                if (rows) d.values = image ? rows.map(function(r) { return r && typeof r === 'object' ? Object.assign({}, r) : r; }) : rows;
             });
-            self._dropEmptyLegends(id, vg);
+            if (!image) self._dropEmptyLegends(id, vg);
+            else {
+                var empty = self._emptyLegends(vg);
+                vg.legends = (vg.legends || []).filter(function(L) { return empty.indexOf(L) === -1; });
+            }
             return vg;
         }});
     },
@@ -3748,9 +5494,14 @@ window.AoV = window.AoV || {
     //   taps, and it cancels only once a running redraw has finished, too
     //   late to hold off the page's own pinch zoom. The runtime cancels a
     //   two-finger move at once, and nothing else;
-    // - a wheel over the drawing never scrolls the page, also while a heavy
-    //   map is still redrawing the previous step (Vega's own cancel waits for
-    //   that redraw);
+    // - a wheel turn that zooms the map never scrolls the page, also while a
+    //   heavy map is still redrawing the previous step (Vega's own cancel
+    //   waits for that redraw), and a turn the map cannot follow (out at the
+    //   fitted view, in at the closest zoom, a sideways swipe) is the page's,
+    //   so a page whose map stays in view still scrolls over it. Vega's
+    //   cancel (the spec's `consume`) cannot tell the two apart: it is
+    //   unconditional and an event filter cannot read a signal, so the
+    //   runtime drops it (_mapWheelPatch) and decides alone (_mapWheelTaken);
     // - a reset control, shown while the map is zoomed or moved, that brings
     //   back the fitted view. Not a double-click: on a map every pixel is a
     //   region, so a double-click is also two `aov:click`s, which a
@@ -3795,10 +5546,42 @@ window.AoV = window.AoV || {
         var end = function(event) { if (mine()) self._mapPinchStart(id, event); };
         el.addEventListener('touchend', end, {passive: true});
         el.addEventListener('touchcancel', end, {passive: true});
+        // In the capture phase, so the zoom is read before Vega's listener on
+        // the drawing applies the turn: the turn back to the fitted view
+        // still zooms, and is cancelled.
         el.addEventListener('wheel', function(event) {
-            var t = event.target;
-            if (mine() && t && t.closest && t.closest('canvas.marks, svg.marks') && self._mapView(id)) event.preventDefault();
-        }, {passive: false});
+            var t = event.target, view;
+            if (!mine() || !t || !t.closest || !t.closest('canvas.marks, svg.marks')) return;
+            view = self._mapView(id);
+            if (view && self._mapWheelTaken(view.signal(self._AOV_ZOOM), event)) event.preventDefault();
+        }, {capture: true, passive: false});
+    },
+    // Whether the map takes a wheel turn from the page: whether the turn
+    // changes the zoom `z`, by the rule of the spec's wheel handler (Julia's
+    // `_map_zoom_params`). A trackpad pinch arrives as a wheel with ctrlKey;
+    // it stays the map's where the map cannot zoom further, as a two-finger
+    // touch does (_mapPinchMove), so the page never zooms under a map. A
+    // change below 1e-9 of the zoom is rounding, not a change a reader sees:
+    // one notch in and one out leave k at 1.0000000000000002.
+    // LOCKSTEP: `_MAP_WHEEL_JS` (src/to_html.jl).
+    _mapWheelTaken: function(z, event) {
+        if (event.ctrlKey || !z) return true;
+        var k = Math.min(Math.max(z.k * Math.pow(1.001, -event.deltaY * Math.pow(16, event.deltaMode)), 1),
+            this._MAP_ZOOM_MAX);
+        return Math.abs(k - z.k) > 1e-9 * z.k;
+    },
+    // The compiled map spec without Vega's cancel of the wheel (see
+    // _mapZoom's notes); the handler still zooms. LOCKSTEP:
+    // `_MAP_WHEEL_PATCH_JS` (src/to_html.jl).
+    _mapWheelPatch: function(vg) {
+        var name = this._AOV_ZOOM;
+        ((vg && vg.signals) || []).forEach(function(s) {
+            if (s.name !== name) return;
+            (s.on || []).forEach(function(h) {
+                [].concat(h.events || []).forEach(function(e) { if (e && e.type === 'wheel') delete e.consume; });
+            });
+        });
+        return vg;
     },
     // A point given in client coordinates, in the coordinates of the facet
     // cell it lies in (the view's own when it is not faceted), with that
@@ -3846,7 +5629,20 @@ window.AoV = window.AoV || {
         view.signal(this._AOV_ZOOM, {k: k, x: mx - k / p.z.k * (p.x - p.z.x), y: my - k / p.z.k * (p.y - p.z.y)});
         view.runAsync();
     },
-    _mapZoomAtRest: function(z) { return !z || (z.k === 1 && z.x === 0 && z.y === 0); },
+    // Whether the zoom `z` shows the fitted view, {k: 1, x: 0, y: 0}, up to
+    // rounding. Zooming back to the fitted view seldom lands on it exactly:
+    // one wheel notch in and one out leave k = 1.0000000000000002 and x, y
+    // some 1e-14 px off 0, and a pinch back leaves the like. So k within 1e-9
+    // of 1 (where _mapWheelTaken leaves a turn down to the page) and x, y
+    // within 1e-6 px of 0 are at rest: the reset control hides, no zoom is
+    // kept for a re-embed, and marks are drawn whole (_MAP_MOVED, the same
+    // test as a Vega expression, for _panZoomClip). LOCKSTEP:
+    // `_MAP_ZOOM_MOVED` (src/to_vegalite.jl), which the bare `to_html(spec)`
+    // embed's `_PAN_ZOOM_CLIP_JS` uses.
+    _MAP_MOVED: 'abs(aov_zoom.k - 1) > 1e-9 || abs(aov_zoom.x) > 1e-6 || abs(aov_zoom.y) > 1e-6',
+    _mapZoomAtRest: function(z) {
+        return !z || (Math.abs(z.k - 1) <= 1e-9 && Math.abs(z.x) <= 1e-6 && Math.abs(z.y) <= 1e-6);
+    },
     _mapZoomChanged: function(id, value) {
         var rest = this._mapZoomAtRest(value);
         if (rest) delete this._mapZooms[id]; else this._mapZooms[id] = {k: value.k, x: value.x, y: value.y};
@@ -3904,6 +5700,7 @@ window.AoV = window.AoV || {
             self.resetZoom(id);
         });
         el.appendChild(b);
+        self._nameControl(b, b.textContent);
     },
 
     onSignal: function(id, signal, callback) {
@@ -3996,7 +5793,7 @@ window.AoV = window.AoV || {
             var s = JSON.parse(JSON.stringify(spec));
             // Domains do not depend on the size; a headless view has no container.
             delete s.autosize;
-            if (s.width === 'container') s.width = 400;
+            if (s.width === 'container') s.width = self._FALLBACK_WIDTH;
             var vg = vegaLite.compile(s, {logger: vega.logger(vega.None)}).spec;
             if (!(vg.signals || []).some(function(sig) { return sig.name === P; })) return null;
             var scales = (vg.scales || []).filter(function(sc) { return dataDriven(sc.domain); });
@@ -4012,8 +5809,11 @@ window.AoV = window.AoV || {
                     if (!scale) return;
                     var d = scale.domain(), acc = domains[sc.name];
                     if (discrete(sc.type)) { domains[sc.name] = merge(acc || [], d); return; }
-                    if (d.length !== 2) return;
-                    var lo = +d[0], hi = +d[1];
+                    // A diverging scale (`domainMid`) reads [lo, mid, hi]; its
+                    // fixed domain is [lo, hi], and Vega puts the midpoint back.
+                    var n = sc.domainMid != null ? 3 : 2;
+                    if (d.length !== n) return;
+                    var lo = +d[0], hi = +d[n - 1];
                     if (!isFinite(lo) || !isFinite(hi)) return;
                     domains[sc.name] = acc ? [Math.min(acc[0], lo), Math.max(acc[1], hi)] : [lo, hi];
                 });
@@ -4176,7 +5976,7 @@ window.AoV = window.AoV || {
         st.box = box;
         var range = box.querySelector('.aov-frame-slider');
         range.max = String(st.values.length - 1);
-        range.setAttribute('aria-label', st.meta.field);
+        this._nameControl(range, st.meta.field);
         this._frameRender(id);
     },
     // A frame value as the player shows it: a midnight timestamp as its date.
@@ -4192,7 +5992,7 @@ window.AoV = window.AoV || {
         var range = st.box.querySelector('.aov-frame-slider');
         var out = st.box.querySelector('.aov-frame-value');
         play.textContent = st.playing ? '⏸︎' : '▶︎';
-        play.setAttribute('aria-label', word);
+        this._nameControl(play, word);
         play.title = word;
         var label = this._frameLabel(st.values[st.index]);
         range.value = String(st.index);
@@ -4394,6 +6194,9 @@ window.AoV = window.AoV || {
         var s = JSON.parse(JSON.stringify(spec));
         if (theme) this._hostInk(s, theme, el);
         var vg = this._passiveMarks(vegaLite.compile(s, theme ? {config: theme} : {}).spec);
+        if (theme && !(s.config && s.config.legend && s.config.legend.symbolBaseFillColor !== undefined)) {
+            this._stripHostLegendBaseFill(vg, theme.legend.symbolBaseFillColor);
+        }
         var own = (spec._aov && spec._aov.cells && spec._aov.cells.own) || [];
         if (plan) (vg.scales || []).forEach(function(sc) {
             var d = plan.domains[sc.name];
@@ -4521,8 +6324,8 @@ window.AoV = window.AoV || {
     // The facet fields of a spec: its facet operator's or facet encodings',
     // and each per-column-Y child's.
     _specFacetFields: function(spec) {
-        var out = [];
-        var push = function(d) { if (d && typeof d === 'object' && d.field !== undefined) out.push(String(d.field)); };
+        var out = [], self = this;
+        var push = function(d) { if (d && typeof d === 'object' && d.field !== undefined) out.push(self._fieldName(String(d.field))); };
         (function view(v) {
             if (!v || typeof v !== 'object') return;
             if (v.facet) { push(v.facet); push(v.facet.row); push(v.facet.column); }
@@ -5033,9 +6836,16 @@ window.AoV = window.AoV || {
     // Move the shown tooltip next to client point (x, y), where a finger on
     // it does not cover it: above it, else beside it, else below it, inside
     // the visible area. Vega's tooltip handler puts it below and to the right.
+    // The tooltip takes no touch: a finger on it reaches what is drawn
+    // beneath, so where it covers another mark a tap or long press there
+    // means that mark, as if the tooltip were not drawn, and elsewhere it is
+    // a tap on empty plot space or a press outside the plot (snag
+    // touch-tooltip-ta-73201237). The element is vega-tooltip's, shared with
+    // the mouse, whose tooltip sits beside the pointer and is unaffected.
     _placeTouchTip: function(x, y) {
         var tip = document.querySelector('.vg-tooltip.visible');
         if (!tip) return;
+        tip.style.pointerEvents = 'none';
         var b = tip.getBoundingClientRect(), w = b.width, h = b.height, g = this._TOUCH_TIP_GAP, v = this._visibleArea();
         var cx = Math.max(v.left, Math.min(v.right - w, x - w / 2)), cy = Math.max(v.top, Math.min(v.bottom - h, y - h / 2));
         var spots = [[cx, y - g - h], [x + g, cy], [x - g - w, cy], [cx, y + 2 * g]], at = [cx, Math.max(v.top, y - g - h)];
@@ -5503,7 +7313,7 @@ window.AoV = window.AoV || {
                     var d = vg && (vg.data || []).filter(function(x) { return x.name === e.dataset; })[0];
                     var rows = d && d.format ? vega.read(lists[i], d.format) : lists[i];
                     (self._keyedShown[id] = self._keyedShown[id] || {})[e.dataset] = want;
-                    self._applyRows(id, v, e.dataset, rows, vega.changeset().remove(function() { return true; }).insert(rows));
+                    self._applyRows(id, v, e.dataset, rows, null);
                 });
             });
         }).catch(function(err) {
@@ -5769,11 +7579,11 @@ window.AoV = window.AoV || {
             // Bars on a continuous x are placed by edges AoV computes
             // (`_bar_edges!`, src/layer_to_vl.jl): their x is their own column.
             var edges = u._aov_edges && u._aov_edges.channel === 'x' && x.field === u._aov_edges.lo ? u._aov_edges : null;
-            var xf = edges ? edges.field : dodge && x.field === dodge.as ? dodge.field : x.field;
+            var xf = edges ? edges.field : dodge && x.field === dodge.as ? dodge.field : this._fieldName(x.field);
             if (plan.x === null) { plan.x = xf; plan.xType = x.type; plan.xTitle = x.title || xf; }
             if (xf !== plan.x) return;
             if (this._READOUT_PATHS[mark]) paths = true;
-            var color = enc.color && enc.color.field;
+            var color = enc.color && this._fieldName(enc.color.field);
             if (color && plan.series === null) plan.series = color;
             var tip = [].concat(enc.tooltip || []).filter(function(t) { return t && t.field === y.field; })[0];
             var tipTitle = tip ? this._readoutTitleText(tip.title) : null;
@@ -5781,8 +7591,8 @@ window.AoV = window.AoV || {
             // is drawn as a layer of its own, the mark itself first.
             var base = prefix + (layered ? 'layer_' + i + '_' : '');
             var name = base + (this._readoutOverlaid(markDef, enc, config) ? 'layer_0_marks' : 'marks');
-            plan.units[name] = {mark: mark, x: xf, edges: edges, y: y.field, y2: enc.y2 && enc.y2.field, color: color,
-                title: this._readoutTitleText(y.axis && y.axis.title) || this._readoutTitleText(y.title) || tipTitle || y.field,
+            plan.units[name] = {mark: mark, x: xf, edges: edges, y: this._fieldName(y.field), y2: enc.y2 && this._fieldName(enc.y2.field), color: color,
+                title: this._readoutTitleText(y.axis && y.axis.title) || this._readoutTitleText(y.title) || tipTitle || this._fieldName(y.field),
                 tip: tipTitle, label: typeof u._aov_label === 'string' ? u._aov_label : this._readoutDatumName(color ? {} : enc),
                 index: plan.order.length};
             plan.order.push(name);
@@ -6080,9 +7890,11 @@ window.AoV = window.AoV || {
             });
         });
         list.forEach(function(s) {
-            s.median = null; s.lo = null; s.hi = null; s.single = [];
+            s.median = null; s.lo = null; s.hi = null; s.single = []; s.banded = false;
             Object.keys(s.units).forEach(function(k) {
                 var cs = s.units[k], u = cs[0].unit;
+                // A band at this x, with bounds or not: the series is an estimate.
+                if (u.y2) s.banded = true;
                 cs.forEach(function(c) {
                     var a = +c.datum[u.y], b = u.y2 ? +c.datum[u.y2] : NaN;
                     if (isFinite(a) && isFinite(b)) {
@@ -6108,16 +7920,96 @@ window.AoV = window.AoV || {
         });
     },
     // A value and its interval at the precision the interval supports: the
-    // second significant digit of its width; a lone value to four
-    // significant digits. In the plot's locale (`locale_config`).
-    _readoutText: function(view, s) {
+    // second significant digit of its width, at any magnitude (a width of
+    // 586,019 rounds to ten thousands, `2,240,000 (1,960,000–2,550,000)`),
+    // halves away from zero; a lone value to four significant digits. Both
+    // grouped, in the plot's locale (`locale_config`). The place is 10^e, e
+    // the width's decade less one; `+ 1e-12` keeps an exact power of ten in
+    // its own decade. From 10,000 on, counted once rounded, an interval's
+    // numbers are written in the unit of the largest, in the words of
+    // `words` (`_compactWords`): `2,24 Mio. (1,96–2,55 Mio.)`, the unit
+    // moving the point only.
+    // Without an interval (decision `0n8bisj`): an estimate whose
+    // bounds are missing (`s.banded`) as HTMXObjects' `format_interval`
+    // writes it, from 10,000 on at two significant digits in its unit
+    // (`1,4 Mio.`); a plain line's whole number exactly (`2.243.517`), any
+    // other value at four significant digits, from 10,000 on in its unit
+    // (`2,238 Mio.`). Below 10,000 both keep four significant digits.
+    // LOCKSTEP: `_estimate_expr` and the calculates before it in
+    // src/analysis_to_vl.jl (the tooltip row; the same arithmetic, so both
+    // show the same text).
+    _readoutText: function(view, s, words) {
         var loc = view.locale ? view.locale() : null;
         var fmt = function(spec) { return loc && loc.format ? loc.format(spec) : function(v) { return String(v); }; };
-        if (s.lo === null) return fmt('.4~r')(s.median);
-        var w = s.hi - s.lo, digits = w > 0 ? Math.min(10, Math.max(0, 1 - Math.floor(Math.log10(w)))) : 2;
-        var f = fmt(',.' + digits + 'f'), sep = s.lo < 0 || s.hi < 0 ? ' – ' : '–';
-        var range = f(s.lo) + sep + f(s.hi);
-        return s.median === null ? range : f(s.median) + ' (' + range + ')';
+        if (s.lo === null) return this._loneText(fmt, s.median, !!s.banded, words);
+        var w = s.hi - s.lo, e = w > 0 && isFinite(w) ? Math.max(-10, Math.floor(Math.log(w) / Math.LN10 + 1e-12) - 1) : -2;
+        var sep = s.lo < 0 || s.hi < 0 ? ' – ' : '–';
+        var unit = this._compactUnit(s.median === null ? [s.lo, s.hi] : [s.median, s.lo, s.hi], e, words);
+        var f, a = '', b = '';
+        if (unit) {
+            var inUnit = fmt(',.' + Math.max(0, unit.power - e) + 'f');
+            a = unit.before; b = unit.after;
+            f = function(v) {
+                var n = e > 0 ? Math.round(Math.abs(v) / Math.pow(10, e)) : Math.round(Math.abs(v) * Math.pow(10, -e));
+                return inUnit((v < 0 ? -1 : 1) * n * Math.pow(10, e - unit.power));
+            };
+        } else {
+            var place = Math.pow(10, e), fixed = fmt(',.' + Math.min(10, Math.max(0, -e)) + 'f');
+            f = function(v) { return fixed(e > 0 ? (v < 0 ? -1 : 1) * Math.round(Math.abs(v) / place) * place : v); };
+        }
+        var range = f(s.lo) + sep + a + f(s.hi) + b;
+        return s.median === null ? range : a + f(s.median) + b + ' (' + range + ')';
+    },
+    // A number without an interval (`_readoutText`): `estimate` for one
+    // whose band has no bounds here.
+    _loneText: function(fmt, v, estimate, words) {
+        var a = Math.abs(v);
+        if (!(a > 0 && isFinite(a))) return fmt(',.4~r')(v);
+        if (!estimate && Number.isInteger(v)) return fmt(',.0f')(v);
+        var d = Math.floor(Math.log(a) / Math.LN10 + 1e-12);
+        var e = estimate ? this._lonePlace(a, d) : d - 3;
+        var unit = this._compactUnit([v], e, words);
+        if (!unit) return fmt(',.4~r')(v);
+        var n = e > 0 ? Math.round(a / Math.pow(10, e)) : Math.round(a * Math.pow(10, -e));
+        var digits = Math.max(0, unit.power - e);
+        return unit.before + fmt(',.' + digits + (estimate ? 'f' : '~f'))((v < 0 ? -1 : 1) * n * Math.pow(10, e - unit.power)) + unit.after;
+    },
+    // The place an estimate without bounds is rounded at, as HTMXObjects'
+    // compact rounding writes it: one below its decade `d`, no finer than
+    // its unit, one up after a carry; a carry into the next unit rounds at
+    // its decade. LOCKSTEP: `_estimate_place_expr` in src/analysis_to_vl.jl.
+    _lonePlace: function(a, d) {
+        var u0 = d < 3 ? 0 : Math.min(3 * Math.floor(d / 3), 12), p0 = Math.min(d - 1, u0);
+        var carry = Math.round(a / Math.pow(10, p0)) * Math.pow(10, p0) >= Math.pow(10, d + 1);
+        return carry && (d + 1) % 3 === 0 && d + 1 <= 12 ? d : carry && p0 < u0 ? p0 + 1 : p0;
+    },
+    // The unit an interval's numbers `vals` are written in, rounded at 10^e:
+    // `{power, before, after}` for the largest once rounded, from `words.from`
+    // up and below 10^15; null (in full) below, without words, or past a
+    // trillion's range. LOCKSTEP: `_estimate_size_expr` / `_estimate_unit_expr`
+    // in src/analysis_to_vl.jl.
+    _compactUnit: function(vals, e, words) {
+        if (!words) return null;
+        var a = Math.max.apply(null, vals.map(Math.abs));
+        var s = e > 0 ? Math.round(a / Math.pow(10, e)) * Math.pow(10, e) : Math.round(a * Math.pow(10, -e)) / Math.pow(10, -e);
+        if (!(isFinite(s) && s >= words.from && s < 1e15)) return null;
+        var k = Math.floor(Math.log(s) / Math.LN10 + 1e-12);
+        var power = k >= 12 ? 12 : k >= 9 ? 9 : k >= 6 ? 6 : k >= 3 ? 3 : 0;
+        if (!power) return null;
+        var t = String(words[{3: 'thousand', 6: 'million', 9: 'billion', 12: 'trillion'}[power]]).split('{number}');
+        return t.length === 2 ? {power: power, before: t[0], after: t[1]} : null;
+    },
+    // The words a plot's large numbers are written in: its locale's
+    // `compact` (`locale_config` sets it); English without a locale, as
+    // Vega's own en-US; none (every number in full) for a number locale
+    // that brings no words. LOCKSTEP: `_spec_compact_words` and
+    // `_COMPACT_WORDS[:en]` in src/locales.jl.
+    _COMPACT_EN: {thousand: '{number}k', million: '{number}M', billion: '{number}B', trillion: '{number}T', from: 10000},
+    _compactWords: function(spec) {
+        var loc = spec && spec.config && spec.config.locale;
+        if (!loc) return this._COMPACT_EN;
+        if (loc.compact) return loc.compact;
+        return loc.number ? null : this._COMPACT_EN;
     },
     // The shown x: a date as `2026-03-15` when every x of the panel is a
     // date (Vega reads a Julia Date as UTC midnight), else a time as
@@ -6175,6 +8067,7 @@ window.AoV = window.AoV || {
         // its y title, unless that title already names every row (one
         // uncoloured series), which then reads as it does alone.
         var titles = st.plan.panelTitles || {}, groups = [];
+        var cur = self._cur[id], words = self._compactWords(cur && cur.spec);
         entries.forEach(function(s) {
             var g = groups[groups.length - 1];
             if (!g || g.panel !== s.panel) groups.push(g = {panel: s.panel, rows: []});
@@ -6198,7 +8091,7 @@ window.AoV = window.AoV || {
                 sw.style.cssText = 'display:inline-block;width:0.6em;height:0.6em;border-radius:50%;margin-right:0.4em;' +
                     'vertical-align:baseline;background:' + (s.colour || look.key);
                 row.appendChild(sw);
-                row.appendChild(document.createTextNode(s.name + ': ' + self._readoutText(view, s)));
+                row.appendChild(document.createTextNode(s.name + ': ' + self._readoutText(view, s, words)));
                 box.appendChild(row);
             });
         });
@@ -6261,12 +8154,18 @@ window.AoV = window.AoV || {
         return rows.filter(function(r) { return !r || r.__aov_pad !== true; });
     },
 
-    // Whether a mark draws values from its rows: it is not a text mark, and a
-    // channel that shows values reads a column. Names on a map, an uncoloured
-    // region and an outline draw none.
+    // Whether a mark draws values from its rows: it is not a text mark, not
+    // context, and a channel that shows values reads a column. Names on a map,
+    // an uncoloured region and an outline draw none. A layer marked
+    // `config(data_export=false)` is context, such as a reference line, though
+    // it reads a column for its position: the server styles its marks
+    // `aov-context`. LOCKSTEP: `_AOV_CONTEXT` (src/to_vegalite.jl).
     _NOT_VALUE_CHANNELS: {text: 1, tooltip: 1, description: 1, ariaRoleDescription: 1, href: 1, url: 1, cursor: 1},
+    _isContextStyle: function(style) {
+        return style === 'aov-context' || (Array.isArray(style) && style.indexOf('aov-context') !== -1);
+    },
     _markDrawsValues: function(mark) {
-        if (mark.type === 'text') return false;
+        if (mark.type === 'text' || this._isContextStyle(mark.style)) return false;
         var update = (mark.encode && mark.encode.update) || {}, skip = this._NOT_VALUE_CHANNELS;
         return Object.keys(update).some(function(channel) {
             return !skip[channel] && [].concat(update[channel]).some(function(e) {
@@ -6312,10 +8211,16 @@ window.AoV = window.AoV || {
                 }
                 var source = from.data && scope[from.data];
                 if (!source) return;
-                var d = drawn[source.root] = drawn[source.root] || {name: source.root, tags: {}, untagged: false};
-                var values = self._markDrawsValues(m);
-                if (source.tag === undefined) d.untagged = d.untagged || values;
-                else d.tags[source.tag] = d.tags[source.tag] || values;
+                var d = drawn[source.root] = drawn[source.root] ||
+                    {name: source.root, tags: {}, untagged: false, shownTags: {}, shown: false};
+                var values = self._markDrawsValues(m), shown = !self._isContextStyle(m.style);
+                if (source.tag === undefined) {
+                    d.untagged = d.untagged || values;
+                    d.shown = d.shown || shown;
+                } else {
+                    d.tags[source.tag] = d.tags[source.tag] || values;
+                    d.shownTags[source.tag] = d.shownTags[source.tag] || shown;
+                }
             });
         })(vg, {});
         return (vg.data || []).filter(function(d) { return !d.source && drawn[d.name]; })
@@ -6325,9 +8230,15 @@ window.AoV = window.AoV || {
     // The rows a plot's CSV download and data preview give, [{label, rows}, ...]:
     // one group per dataset that draws values, a merged dataset's sources apart
     // (`_splitBySource`). A figure that draws no values, such as a plain outline
-    // map, gives what it draws. With several datasets, those without `__src` are
-    // labelled as a merged dataset's would be, `_s1`, `_s2`, … in layer order, so
-    // `layer_labels` reads the same on a faceted figure and on one without facets.
+    // map, gives what it draws. A layer marked as context
+    // (`config(data_export=false)`) is given in neither case, so a figure of
+    // nothing but context gives no rows; it keeps its place, so the `_sN` of
+    // the tables after it do not depend on the mark. With several datasets, a table the page named
+    // (`data(rows; name)`, the name `AoV.updateData` fills) is labelled by that
+    // name, and the others as a merged dataset's would be, `_s1`, `_s2`, … in
+    // layer order, so `layer_labels` reads the same on a faceted figure and on
+    // one without facets. A named table also keeps its place as `position`, so
+    // a `layer_labels` entry keyed `_s2` still finds it (`_groupHeading`).
     _plotGroups: function(id) {
         var view = this.views[id];
         if (!view) return null;
@@ -6340,8 +8251,8 @@ window.AoV = window.AoV || {
         var all = [], values = [];
         drawn.forEach(function(d, i) {
             self._splitBySource(self._selectFiltered(id, self._withoutPads(view.data(d.name)))).forEach(function(g) {
-                var group = {label: g.label, rows: g.rows, place: i + 1};
-                all.push(group);
+                var group = {label: g.label, rows: g.rows, place: i + 1, dataset: d.name};
+                if (d.shown || (g.label !== null && d.shownTags[g.label])) all.push(group);
                 if (d.untagged || (g.label !== null && d.tags[g.label])) values.push(group);
             });
         });
@@ -6349,9 +8260,29 @@ window.AoV = window.AoV || {
         if (!groups.length) groups = all.filter(nonEmpty);
         if (!groups.length) return [{label: null, rows: []}];
         return groups.map(function(g) {
-            var label = g.label === null && groups.length > 1 ? '_s' + g.place : g.label;
-            return {label: label, rows: g.rows};
+            if (g.label !== null || groups.length < 2) return {label: g.label, rows: g.rows};
+            var position = '_s' + g.place;
+            return self._givenTableName(g.dataset) ?
+                {label: g.dataset, position: position, rows: g.rows} : {label: position, rows: g.rows};
         });
+    },
+
+    // Whether a dataset's name is one a page gave its table (`data(rows; name)`)
+    // rather than one Vega-Lite (`source_0`, `data_1`) or AoV (`aov_…`) gave it.
+    // A page cannot give those (`_check_table_name`, src/named_tables.jl).
+    // LOCKSTEP: `_RESERVED_TABLE_NAME` (src/named_tables.jl).
+    _givenTableName: function(name) {
+        return typeof name === 'string' && !/^(source|data)_[0-9]+$/.test(name) && name.indexOf('aov_') !== 0;
+    },
+
+    // The words a dataset of `_plotGroups` is headed with, in its "⬇ CSV · …"
+    // entry, its file name and the data preview: its `layer_labels` entry,
+    // keyed by its label (a table's name, a merged source or `_s1`, `_s2`, …)
+    // or, for a named table, by its place too, else the label itself.
+    _groupHeading: function(g, labels) {
+        if (g.label === null) return null;
+        labels = labels || {};
+        return labels[g.label] || (g.position && labels[g.position]) || g.label;
     },
 
     // Split rows by a discriminator column (e.g. "__src" for multi-source layered specs).
@@ -6382,9 +8313,24 @@ window.AoV = window.AoV || {
         return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
     },
 
+    // The columns of a table's rows, in the order the rows give them: the first
+    // row's keys as they come, then each key a later row adds, where it first
+    // appears. ⬇ CSV and "Show data" both list these, so they agree with each
+    // other and with the rows the figure was given (a Julia table's column order,
+    // `data_to_vl`; rows sent with `updateData` in their keys' order).
+    _rowColumns: function(rows) {
+        var cols = [], seen = new Set();
+        (rows || []).forEach(function(r) {
+            if (r && typeof r === 'object') Object.keys(r).forEach(function(k) {
+                if (!seen.has(k)) { seen.add(k); cols.push(k); }
+            });
+        });
+        return cols;
+    },
+
     _rowsToCsv: function(rows) {
         if (!rows || !rows.length) return '';
-        var cols = Object.keys(rows[0]);
+        var cols = this._rowColumns(rows);
         var self = this;
         var header = cols.map(self._csvEscape).join(',');
         var body = rows.map(function(r) {
@@ -6455,12 +8401,15 @@ window.AoV = window.AoV || {
     // dataset's name in `data-aov-csv-part`, and its words without the name in
     // `data-aov-csv-text`, so a saved page rebuilds them the same way.
     _syncCsvEntries: function(id) {
+        var self = this;
         var esc = window.CSS && CSS.escape ? CSS.escape(id) : String(id).replace(/["\\]/g, '\\$&');
         var buttons = document.querySelectorAll('button[data-aov-csv="' + esc + '"]');
         if (!buttons.length || !this.views[id]) return;
         var groups = this._plotGroups(id);
         if (!groups) return;
         var parts = groups.length > 1 ? groups.map(function(g) { return g.label; }) : [null];
+        var headings = {};
+        groups.forEach(function(g) { if (g.label !== null) headings[g.label] = g; });
         var have = [].map.call(buttons, function(b) {
             return b.hasAttribute('data-aov-csv-part') ? b.getAttribute('data-aov-csv-part') : null;
         });
@@ -6479,18 +8428,19 @@ window.AoV = window.AoV || {
                 b.setAttribute('onclick', 'AoV.downloadPlotData(' + args + ')');
             } else {
                 b.setAttribute('data-aov-csv-part', part);
-                b.textContent = word + ' · ' + (labels[part] || part);
+                b.textContent = word + ' · ' + self._groupHeading(headings[part], labels);
                 b.setAttribute('onclick', 'AoV.downloadPlotData(' + args + ', ' + JSON.stringify(part) + ')');
             }
             model.parentNode.insertBefore(b, model);
+            self._nameControl(b, b.textContent);
         });
         [].forEach.call(buttons, function(b) { b.remove(); });
     },
 
     // Public: download the plot's data as CSV (`_plotGroups`). With `part`, the
-    // name of one of its datasets (`_s1`, `_s2`, … or a merged dataset's source,
-    // as a CSV entry carries it), that dataset's file only; without it, one file
-    // per dataset, as before.
+    // label of one of its datasets (a table's name, `_s1`, `_s2`, … or a merged
+    // dataset's source, as a CSV entry carries it), that dataset's file only;
+    // without it, one file per dataset, as before.
     // labels: optional {srcValue: humanLabel} override map.
     downloadPlotData: function(id, filenameBase, labels, part) {
         filenameBase = filenameBase || id;
@@ -6504,21 +8454,20 @@ window.AoV = window.AoV || {
         }
         var self = this;
         groups.forEach(function(g) {
-            var label = g.label === null ? '' : '_' + (labels[g.label] || g.label).replace(/[^A-Za-z0-9_-]+/g, '_');
+            var label = g.label === null ? '' : '_' + self._groupHeading(g, labels).replace(/[^A-Za-z0-9_-]+/g, '_');
             var fname = filenameBase + label + '.csv';
             self._triggerDownload(self._rowsToCsv(g.rows), fname);
         });
     },
 
-    // Public: download the plot as a PNG/SVG image via vega view.toImageURL.
-    // A host-themed plot is transparent on screen; its image is painted
-    // on the host's background so its text stays legible as a file.
-    downloadPlotImage: function(id, format, filenameBase) {
+    // Public: download the plot as a PNG/SVG image (plotImageURL).
+    // `options` as plotImageURL's.
+    downloadPlotImage: function(id, format, filenameBase, options) {
         filenameBase = filenameBase || id;
         format = (format || 'png').toLowerCase();
         var view = this.views[id];
         if (!view) { console.warn('AoV.downloadPlotImage: no view for', id); return; }
-        return this.plotImageURL(id, format).then(function(url) {
+        return this.plotImageURL(id, format, options).then(function(url) {
             var a = document.createElement('a');
             a.href = url; a.download = filenameBase + '.' + format;
             document.body.appendChild(a); a.click();
@@ -6527,17 +8476,219 @@ window.AoV = window.AoV || {
             console.warn('AoV.downloadPlotImage failed:', err);
         });
     },
-    // The image URL the PNG/SVG download saves.
-    plotImageURL: function(id, format) {
+    // Public: the image the PNG/SVG download saves, as a promise of its URL.
+    // A downloaded image is for use outside the page (a document, a slide,
+    // print), so by default:
+    // - a PNG has 2 pixels per drawn pixel (`options.scale`, any positive
+    //   number; an SVG is drawn at 1, as it scales without loss);
+    // - a plot on a dark page is drawn in its light look, as on a white
+    //   page: black text, Vega's own greys, the light category colours, the
+    //   page's font and `--aov-*` look, on white (_lightImageURL).
+    //   `options.theme = 'page'` keeps the page's colours instead.
+    // A host-themed plot is transparent on screen; its image is painted on
+    // the background it is drawn for, so its text stays legible as a file.
+    // A plot on a light page, and one drawn without the host theme
+    // (`theme=:none`), is its own view's image.
+    plotImageURL: function(id, format, options) {
+        format = (format || 'png').toLowerCase();
+        options = options || {};
         var view = this.views[id];
         if (!view) return Promise.reject(new Error('AoV.plotImageURL: no view for ' + id));
-        if (!(id in this._themeKeys)) return view.toImageURL(format || 'png');
+        var scale = options.scale === undefined || options.scale === null ? (format === 'png' ? 2 : 1) : +options.scale;
+        if (!(scale > 0)) return Promise.reject(new Error('AoV.plotImageURL: scale must be a positive number, got ' + options.scale));
+        if (options.theme !== undefined && options.theme !== 'light' && options.theme !== 'page')
+            return Promise.reject(new Error("AoV.plotImageURL: theme must be 'light' or 'page', got " + options.theme));
+        if (!(id in this._themeKeys)) return view.toImageURL(format, scale);
+        var el = this._els[id];
+        if (options.theme !== 'page' && this._darkPage(el)) {
+            try { return this._lightImageURL(id, format, scale); } catch (err) { return Promise.reject(err); }
+        }
+        return this._paintedImageURL(view, this._solidBackground(view.background(), el), format, scale);
+    },
+    // A plot element whose text colour is light: it sits on a dark page.
+    _darkPage: function(el) {
+        var c = el && el.isConnected && this._rgba(getComputedStyle(el).color);
+        return !!c && this._lightText(c);
+    },
+    // `view`'s image on `background`, leaving the view as it was.
+    _paintedImageURL: function(view, background, format, scale) {
         var prev = view.background();
-        view.background(this._solidBackground(prev, this._els[id]));
+        view.background(background);
         var restore = function() { view.background(prev); return view.runAsync(); };
-        return view.toImageURL(format || 'png').then(function(url) {
+        return view.toImageURL(format, scale).then(function(url) {
             return restore().then(function() { return url; });
         }, function(err) { return restore().then(function() { throw err; }); });
+    },
+    // The image of plot `id` in its light look: a second view, drawn off the
+    // page from the same spec as the shown one (embedNow's build, at its
+    // size, with its live rows, frame, selections and fit remedies), whose
+    // colours come from a hidden child of the plot element that is light:
+    // `color-scheme: light` (so a `light-dark()` look resolves light), black
+    // text and a white background. It then takes the shown view's signals
+    // (a corrected width, a map's zoom, the frame) and selection stores (a
+    // zoom or pan, a legend selection), draws the image and is finalized.
+    // The plot's own state is not changed.
+    _lightImageURL: function(id, format, scale) {
+        var self = this, live = this.views[id], again = this._redraws[id], el = this._els[id];
+        if (!again) return Promise.reject(new Error('AoV.plotImageURL: no drawing of ' + id + ' to redraw'));
+        var look = document.createElement('span');
+        look.style.cssText = 'display:none;color-scheme:light;color:#000;background-color:#fff';
+        el.appendChild(look);
+        var drawing;
+        try { drawing = again(look); } finally { look.remove(); }
+        var opts = Object.assign({}, this._withViewLog(id, this._withLiveRows(id, drawing.opts, this._gens[id], drawing.spec, true)),
+            {renderer: 'none', actions: false, tooltip: false, hover: false});
+        // The shown view's signals, and copies of its selection stores
+        // (`<param>_store`), which hold a zoom (`grid`) or a legend selection
+        // that its signals follow. Not its rows: the drawing has its own.
+        var signals = live.getState();
+        (function signalsOnly(st) { delete st.data; (st.subcontext || []).forEach(signalsOnly); })(signals);
+        var stores = live.getState({signals: vega.falsy, recurse: true,
+            data: function(name) { return /_store$/.test(name); }});
+        (function copies(st) {
+            Object.keys(st.data || {}).forEach(function(name) { st.data[name] = self._storeCopy(st.data[name]); });
+            (st.subcontext || []).forEach(copies);
+        })(stores);
+        return Promise.resolve(vegaEmbed(document.createElement('div'), drawing.spec, opts)).then(function(result) {
+            var view = result.view;
+            var image = Promise.resolve().then(function() {
+                // Exclude generated transient gesture/event signals before
+                // restoring state so Vega does not replay empty or stale
+                // pointer/wheel deltas (panLog/panLinear on empty anchors, or
+                // re-applying an old drag/wheel gesture).
+                self._stripExportGestures(signals, self._exportGestureSignals(result.vgSpec), true);
+                view.setState(signals);
+                view.setState(stores);
+                // A run takes these in. setState marks each signal it sets to
+                // skip its next evaluation, which would swallow a change made
+                // before this run (_carrySignals).
+                return view.runAsync();
+            }).then(function() {
+                self._carrySignals(view, result.vgSpec, signals);
+                view.background(self._solidBackground(view.background(), null, 'rgb(255,255,255)'));
+                // Sized again, as after the page's own label layout: rows of
+                // reference labels add to the height.
+                return view.resize().runAsync();
+            }).then(function() { return view.toImageURL(format, scale); });
+            return image.then(function(url) { result.finalize(); return url; },
+                function(err) { result.finalize(); throw err; });
+        });
+    },
+    // Generated transient gesture/event signals that must not be copied into
+    // an off-page export view (`_lightImageURL`). Identified structurally from
+    // `vgSpec` — never by a loose name match against user signals:
+    // - for every compiled Vega-Lite selection `<sel>` proven by a `<sel>_store`
+    //   dataset or `<sel>_tuple_fields` signal in `vgSpec`, its generated
+    //   translate/zoom anchors and deltas, scale trigger, toggle and
+    //   tuple/modify relays (in single views, layers, facets and panels);
+    // - Vega-Lite's event-driven `unit`/`facet` pointer-group signals;
+    // - AoV's own gesture/event signals (`aov_cell_zoom`, `aov_cell_zoom_reset`,
+    //   `aov_cell_zoom_reset_cell`, `aov_legend_press`, `aov_zoom_drag`).
+    // Returns `{top, sub}` lookup maps for top-level and nested group scopes.
+    _exportGestureSignals: function(vgSpec) {
+        var sels = {}, top = {}, sub = {};
+        var aovEvents = [this._CELL_ZOOM, this._CELL_ZOOM_RESET, this._CELL_ZOOM_RESET + '_cell',
+            this._LEGEND_PRESS, this._AOV_ZOOM + '_drag'];
+        var suffixes = ['_translate_anchor', '_translate_delta', '_zoom_anchor', '_zoom_delta',
+            '_scale_trigger', '_toggle', '_tuple', '_modify'];
+        (function findSels(node) {
+            if (!node || typeof node !== 'object') return;
+            (node.data || []).forEach(function(d) {
+                if (d && typeof d.name === 'string' && /_store$/.test(d.name)) sels[d.name.slice(0, -6)] = true;
+            });
+            (node.signals || []).forEach(function(s) {
+                if (s && typeof s.name === 'string' && /_tuple_fields$/.test(s.name)) sels[s.name.slice(0, -13)] = true;
+            });
+            (node.marks || []).forEach(function(m) { if (m && m.type === 'group') findSels(m); });
+        })(vgSpec);
+        var generated = {};
+        Object.keys(sels).forEach(function(sel) {
+            suffixes.forEach(function(suf) { generated[sel + suf] = true; });
+        });
+        aovEvents.forEach(function(name) { generated[name] = true; });
+        (function collect(node, isTop) {
+            if (!node || typeof node !== 'object') return;
+            var bag = isTop ? top : sub;
+            (node.signals || []).forEach(function(s) {
+                if (!s || typeof s.name !== 'string') return;
+                if (generated[s.name] || ((s.name === 'unit' || s.name === 'facet') && Array.isArray(s.on) && s.on.length)) {
+                    bag[s.name] = true;
+                }
+            });
+            (node.marks || []).forEach(function(m) { if (m && m.type === 'group') collect(m, false); });
+        })(vgSpec, true);
+        return {top: top, sub: sub};
+    },
+    _stripExportGestures: function(state, skip, isTop) {
+        if (!state || typeof state !== 'object') return;
+        delete state.data;
+        var bag = isTop ? skip.top : skip.sub;
+        if (state.signals) {
+            Object.keys(state.signals).forEach(function(name) {
+                if (bag[name]) delete state.signals[name];
+            });
+        }
+        var self = this;
+        (state.subcontext || []).forEach(function(st) { self._stripExportGestures(st, skip, false); });
+    },
+    // Vega's setState writes a signal's value without marking it changed,
+    // so the operators that read it (a formula, a scale's domain, the
+    // view's size) keep what they computed from its first value. Two kinds
+    // of signal hold state of the shown view that nothing else carries;
+    // each is set again here from `state` (the shown view's getState), as
+    // a copy so that Vega sees the change:
+    // - a top-level signal that holds only a value (no `update`, `on`,
+    //   `init` or `push`): one the runtime or a bound input sets after a
+    //   draw, such as the rows of reference labels (_layoutRefLabels), a
+    //   legend zoom (_legendZoomApply) or a reader's choice in a widget,
+    //   when it differs from its first value. The cell zoom's two counters
+    //   and the legend press are events, not state: setting the reset
+    //   counter again would clear every cell's zoom.
+    // - a facet cell's own zoom (_facetCellZoom): its field signals in the
+    //   cell, which no selection store holds. No public call sets a
+    //   signal of a cell, so they are reached through the view's runtime
+    //   contexts, in the order setState pairs them.
+    // Signals that follow events or expressions recompute from these, from
+    // the selection stores and from the build.
+    _carrySignals: function(view, vgSpec, state) {
+        var self = this, top = (vgSpec && vgSpec.signals) || [], values = (state && state.signals) || {};
+        var events = [self._CELL_ZOOM, self._CELL_ZOOM_RESET, self._LEGEND_PRESS];
+        var copy = function(v) {
+            try { return typeof structuredClone === 'function' ? structuredClone(v) : JSON.parse(JSON.stringify(v)); }
+            catch (err) { return v; }
+        };
+        var fail = function(name, err) { (self._console || console).error.call(console, '[image] signal ' + name, err); };
+        top.forEach(function(s) {
+            if (!s || !(s.name in values) || events.indexOf(s.name) !== -1) return;
+            if (s.update !== undefined || s.on || s.init !== undefined || s.push) return;
+            try { if (JSON.stringify(values[s.name]) === JSON.stringify(s.value === undefined ? null : s.value)) return; }
+            catch (err) { /* not comparable as JSON: set it again */ }
+            try { view.signal(s.name, copy(values[s.name])); } catch (err) { fail(s.name, err); }
+        });
+        var refs = self._zoomFieldSignals(top), fields = [];
+        Object.keys(refs).forEach(function(k) { if (fields.indexOf(refs[k]) === -1) fields.push(refs[k]); });
+        if (!fields.length || !view._runtime) return;
+        (function cells(ctx, st, depth) {
+            if (!ctx || !st) return;
+            if (depth > 0) fields.forEach(function(name) {
+                var op = ctx.signals && ctx.signals[name], value = st.signals && st.signals[name];
+                if (!op || value === undefined || value === null) return;
+                try { view.update(op, copy(value)); } catch (err) { fail(name, err); }
+            });
+            (st.subcontext || []).forEach(function(sub, i) { cells(ctx.subcontext && ctx.subcontext[i], sub, depth + 1); });
+        })(view._runtime, state, 0);
+    },
+    // A copy of a selection store's tuples for another view: new tuples
+    // without Vega's tuple id (a symbol key), so neither view writes onto
+    // the other's. Their parts are shared: Vega-Lite's field entries carry
+    // accessor functions, which no structured copy takes.
+    _storeCopy: function(tuples) {
+        return (tuples || []).map(function(t) {
+            if (!t || typeof t !== 'object') return t;
+            var copy = {};
+            Object.keys(t).forEach(function(k) { copy[k] = t[k]; });
+            return copy;
+        });
     },
 
     // A same-origin vendored <script src> / <link href> (`data-aov-vendor`,
@@ -6584,7 +8735,7 @@ window.AoV = window.AoV || {
         // file does not carry: pin them on the saved plot element.
         if (plotEl && id in this._themeKeys) {
             var live = getComputedStyle(anchor);
-            this._HOST_LOOK.map(function(p) { return p[0]; }).concat(['--aov-category']).forEach(function(name) {
+            this._HOST_LOOK.concat(this._HOST_RANGES).map(function(p) { return p[0]; }).forEach(function(name) {
                 var v = live.getPropertyValue(name).trim();
                 if (v) plotEl.style.setProperty(name, v);
             });
@@ -6596,6 +8747,9 @@ window.AoV = window.AoV || {
         clone.querySelectorAll('[data-aov-frame-for], [data-aov-ribbon-view-for], .aov-ribbon-view, [data-aov-intervals-for], .aov-intervals, .aov-zoom-reset').forEach(function(c) { c.remove(); });
         // A download menu's place is set whenever it opens.
         clone.querySelectorAll('.aov-download-menu').forEach(function(m) { m.removeAttribute('style'); });
+        // A frame's faded edges follow the saved page's own scroll position,
+        // which its embed measures.
+        clone.querySelectorAll('[data-aov-continues]').forEach(function(f) { f.removeAttribute('data-aov-continues'); });
         // Lazy data shells: drop rendered bodies; the fresh page re-renders lazily.
         clone.querySelectorAll('.aov-data-raw-body[data-aov-plot-id], .aov-data-pretty-body[data-aov-plot-id]').forEach(function(b) {
             b.innerHTML = '';
@@ -6716,7 +8870,7 @@ window.AoV = window.AoV || {
         groups.forEach(function(g) {
             if (g.label !== null) {
                 var h = document.createElement('h6');
-                h.textContent = labels[g.label] || g.label;
+                h.textContent = self._groupHeading(g, labels);
                 h.style.margin = '0.5rem 0 0.25rem';
                 container.appendChild(h);
             }
@@ -6776,9 +8930,10 @@ window.AoV = window.AoV || {
     // them a page at a time (`_pagedTable`).
     _TABLE_PAGE: 1000,
 
-    // The rows as a table, sortable by a click on a column heading. `host` is
-    // the element the table goes into, for the words of a paged table's pager
-    // (`_texts`); without it they are English.
+    // The rows as a table, sortable by a click on a column heading. Without
+    // `cols`, its columns are the rows' own, in their order (`_rowColumns`), as
+    // ⬇ CSV lists them. `host` is the element the table goes into, for the words
+    // of a paged table's pager (`_texts`); without it they are English.
     _buildSortableTable: function(rows, cols, host) {
         var table = document.createElement('table');
         table.className = 'striped';
@@ -6787,23 +8942,7 @@ window.AoV = window.AoV || {
             table.innerHTML = '<tbody><tr><td>(empty)</td></tr></tbody>';
             return table;
         }
-        if (!cols) {
-            var rawCols = Object.keys(rows[0]);
-            var stringCols = [], numericCols = [];
-            rawCols.forEach(function(c) {
-                var isNumeric = false;
-                for (var i = 0; i < rows.length; i++) {
-                    var v = rows[i][c];
-                    if (v === null || v === undefined || v === '') continue;
-                    isNumeric = (typeof v === 'number');
-                    break;
-                }
-                (isNumeric ? numericCols : stringCols).push(c);
-            });
-            stringCols.sort();
-            numericCols.sort();
-            cols = stringCols.concat(numericCols);
-        }
+        if (!cols) cols = this._rowColumns(rows);
         if (rows.length > this._TABLE_PAGE) return this._pagedTable(table, rows, cols, host);
         table.appendChild(this._tableHead(cols, function(i, th) {
             if (typeof window.sortTable === 'function') window.sortTable(i, th);
@@ -7057,7 +9196,7 @@ window.AoV = window.AoV || {
         groups.forEach(function(g) {
             if (g.label !== null) {
                 var heading = document.createElement('h6');
-                heading.textContent = labels[g.label] || g.label;
+                heading.textContent = self._groupHeading(g, labels);
                 heading.style.margin = '0.5rem 0 0.25rem';
                 container.appendChild(heading);
             }
@@ -7237,7 +9376,7 @@ window.AoV = window.AoV || {
         var spec = this._remappedSpec(id, mapping);
         if (!spec) return;
         // Ribbon groups that rows sent since the first render brought.
-        var live = (this._liveRows[id] || {}).source_0;
+        var live = (this._liveRows[id] || {})[this._topDataset(this._origSpecs[id] || spec)];
         if (live) spec = this._withRibbonGroups(spec, live) || spec;
         var kept = Object.assign({}, mapping);
         delete kept._comboData;
@@ -7457,6 +9596,11 @@ window.AoV = window.AoV || {
     // applied. Embeds nothing.
     _remappedSpec: function(id, mapping) {
         var self = this;
+        mapping = Object.assign({}, mapping);
+        ['x', 'y', 'color', 'row', 'column'].forEach(function(ch) {
+            if (mapping[ch]) mapping[ch] = self._fieldRef(mapping[ch]);
+        });
+        if (Array.isArray(mapping._dimensions)) mapping._dimensions = mapping._dimensions.map(self._fieldRef);
         var orig = this._origSpecs[id];
         if (!orig) { console.warn('AoV.remapEncoding: no stored spec for', id); return null; }
         var spec = JSON.parse(JSON.stringify(orig));
@@ -7485,7 +9629,7 @@ window.AoV = window.AoV || {
             // declared further down, so at this point the hoisted `var` is
             // still undefined (proven live: `_titles[f]` TypeError).
             var _titlesC = mapping._comboTitles || {};
-            function _fieldTitleC(f) { return _titlesC[f] || f; }
+            function _fieldTitleC(f) { var name = self._fieldName(f); return _titlesC[name] || name; }
             // A child's layers: a facet view's inner ones, a stack panel's own.
             function _kidLayersC(child) {
                 var layersC = child && (stackC ? child.layer : child.spec && child.spec.layer);
@@ -7551,7 +9695,8 @@ window.AoV = window.AoV || {
                 var sampleC = null;
                 if (valsC) {
                     for (var i = 0; i < valsC.length; i++) {
-                        if (valsC[i] && valsC[i][newField] !== undefined && valsC[i][newField] !== null) { sampleC = valsC[i][newField]; break; }
+                        var valueC = valsC[i] && valsC[i][self._fieldName(newField)];
+                        if (valueC !== undefined && valueC !== null) { sampleC = valueC; break; }
                     }
                 }
                 var newTypeC = sampleC !== null ? _inferType(sampleC) : null;
@@ -7631,7 +9776,7 @@ window.AoV = window.AoV || {
 
         // Resolve combo titles for human-readable legend/facet headers
         var _titles = mapping._comboTitles || {};
-        function _fieldTitle(f) { return _titles[f] || f; }
+        function _fieldTitle(f) { var name = self._fieldName(f); return _titles[name] || name; }
 
         // Color remapping
         if ('color' in mapping) {
@@ -7735,7 +9880,7 @@ window.AoV = window.AoV || {
                 // mapping has an undodged recipe (`by` null), which a new
                 // colour dodges.
                 var dx = spec._aov && spec._aov.dodgeX;
-                if (dx && dodged === (dx.by || null) && dodged !== (cf || null)) {
+                if (dx && self._fieldName(dodged) === (dx.by || null) && dodged !== (cf || null)) {
                     var dxRows = (spec.data && spec.data.values) || [];
                     var dxDomain = null;
                     layers.forEach(function(l) {
@@ -7753,10 +9898,10 @@ window.AoV = window.AoV || {
                                     return r && r.__aov_pad !== true && (tag === null || r.__src === tag);
                                 }), cf) : [];
                             }
-                            t.calculate = self._dodgeXExpr(dx.field, cf, dxDomain, dx.span, dx.scale);
+                            t.calculate = self._dodgeXExpr(dx.field, self._fieldName(cf), dxDomain, dx.span, dx.scale);
                         });
                     });
-                    spec._aov.dodgeX = Object.assign({}, dx, {by: cf || null, domain: dxDomain || []});
+                    spec._aov.dodgeX = Object.assign({}, dx, {by: self._fieldName(cf) || null, domain: dxDomain || []});
                 }
                 layers.forEach(function(l) {
                     if (!l.encoding) return;
@@ -7972,8 +10117,9 @@ window.AoV = window.AoV || {
             var sample = null;
             if (vals) {
                 for (var i = 0; i < vals.length; i++) {
-                    if (vals[i] && vals[i][newField] !== undefined && vals[i][newField] !== null) {
-                        sample = vals[i][newField]; break;
+                    var value = vals[i] && vals[i][self._fieldName(newField)];
+                    if (value !== undefined && value !== null) {
+                        sample = value; break;
                     }
                 }
             }
