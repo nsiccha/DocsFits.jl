@@ -115,9 +115,10 @@ Properties:
 
 - `key`: the content key, `canonical_hash` of the program, the data, the
   settings, the seed and the harness version. The packed summary is the release
-  asset named `<key>.tar`. Fitting a new key for the same label tries to remove
-  older local results. A fresh fit can reuse a saved summary or rebuild it
-  from saved draws and sampler information. Otherwise it samples again.
+  asset named `<key>.tar`. Fitting a new key for the same label retires older
+  local results, so returning to an earlier key samples again. For the current
+  key, a fresh fit reuses the saved summary or rebuilds it from saved draws and
+  sampler information.
 - `draws`: the draws (coordinates × draws × chains), memory-mapped under
   `cache/draws`; local only.
 - `summary`: `(; key, tables, receipt)`, cached under `cache/summaries`: the
@@ -289,12 +290,11 @@ command that runs the fit. An unreadable or mismatched summary fails the build
 without running the sampler, even when the harness has one.
 """
 function docs_summary(fit::DocsFit)
-    path = @cache_path(fit.summary)
-    summary = (ispath(path) || islink(path)) ? read_summary(fit, path) : fetch_summary!(fit)
-    # A direct read bypasses the @versioned property's usual cleanup. Keep
-    # the same policy, but only after a new summary has passed validation.
-    DynamicObjects._prune_stale_versions!(fit)
-    return summary
+    # A direct read bypasses the @versioned property's usual cleanup.
+    # with_cache_entry retires other keys only after the summary validates.
+    DynamicObjects.with_cache_entry(fit, :summary) do path
+        (ispath(path) || islink(path)) ? read_summary(fit, path) : fetch_summary!(fit)
+    end
 end
 
 """

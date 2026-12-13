@@ -14,12 +14,19 @@
         return summary
     end
 
-    original = store_at(mktempdir())
-    seed11 = read_seed(original, 11, 1)
-
-    # Prune a copy so that no live memory mapping can hold its draw file open.
     store = store_at(mktempdir())
-    cp(original.cache, store.cache)
+    seed11 = read_seed(store, 11, 1)
+    # Keep a copy of this cache, holding only the seed 11 fit, for the
+    # rebuild cases below.
+    pristine = store_at(mktempdir())
+    cp(store.cache, pristine.cache)
+
+    # Hold the seed 11 draws mapped while the key changes. Windows then
+    # refuses to delete their file, yet the old run must not be reused.
+    sampled = SAMPLER_CALLS[]
+    mapped = toy_fit(store; seed=11).fit_run.draws
+    @test SAMPLER_CALLS[] == sampled
+    snapshot = copy(mapped)
     @test read_seed(store, 11, 0) == seed11
     seed12 = read_seed(store, 12, 1)
     @test seed12.key != seed11.key
@@ -30,11 +37,12 @@
     @test !@is_cached(run.draws)
     @test !@is_cached(run.info)
     @test read_seed(store, 11, 1).tables == seed11.tables
+    @test mapped == snapshot
 
     # A missing summary can also be rebuilt from a complete saved run.
     for (removed, calls) in ((:none, 0), (:draws, 1), (:info, 1))
         store = store_at(mktempdir())
-        cp(original.cache, store.cache)
+        cp(pristine.cache, store.cache)
         fit = toy_fit(store; seed=11)
         run = fit.fit_run
         rm(@cache_path(fit.summary))

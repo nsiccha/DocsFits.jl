@@ -5,6 +5,14 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.6
+
+- Requires DynamicObjects 0.5.64. Fitting a new key for a label retires the
+  label's older local results even when an open draws array prevents deleting
+  them, so returning to an earlier seed consistently samples again.
+- `docs_summary` retires older keys through DynamicObjects' public
+  `with_cache_entry`, still only after the summary validates.
+
 ## 0.1.5
 
 - `docs_summary` reads the saved summary without sampling, even if the file
