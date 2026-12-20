@@ -1,9 +1,11 @@
 build/
 node_modules/
 package-lock.json
-Manifest.toml
 site/
 cache
 fits-cache/
 src/.vitepress/theme/docsfits-figure.ts
+
+# Generated from the installed AlgebraOfVega at docs build time.
 src/.vitepress/vega-runtime.mts
+src/public/aov/
