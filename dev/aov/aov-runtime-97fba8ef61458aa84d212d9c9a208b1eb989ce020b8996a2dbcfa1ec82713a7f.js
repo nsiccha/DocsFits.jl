@@ -513,6 +513,32 @@ window.AoV = window.AoV || {
         });
     },
 
+    // The compile patch that keeps the labels of a horizontal gradient within
+    // it. Vega centres each on its value and makes no room for what hangs
+    // past the gradient's start, so the canvas cut the outer digits and the
+    // legend stated a false number (snag horizontal-gradi-806cacbf). A spec
+    // carries this `dx` only for a legend it lays across itself
+    // (`_fit_gradient_labels!`, src/to_vegalite.jl). The legends this runtime
+    // lays across (_withTopLegends), and those of a spec without it, get it
+    // here. An authored `dx` stays; a symbol legend's labels have no `perc`.
+    // LOCKSTEP: `_GRADIENT_LABEL_DX` in src/to_vegalite.jl.
+    _GRADIENT_LABEL_DX: "item.align === 'center' ? clamp(0, 0.27 * item.fontSize * length('' + item.text) - item.x, item.x * (1 - datum.perc) / datum.perc - 0.27 * item.fontSize * length('' + item.text)) : 0",
+    _gradientLabelsPatch: function(vg) {
+        var fit = {signal: 'isNumber(datum.perc) ? (' + this._GRADIENT_LABEL_DX + ') : 0'};
+        var cfg = (vg.config && vg.config.legend) || {};
+        (function walk(g) {
+            (g.legends || []).forEach(function(L) {
+                if ((L.direction || cfg.direction) !== 'horizontal') return;
+                var encode = L.encode || {}, labels = encode.labels || {};
+                if ((labels.enter && labels.enter.dx !== undefined) ||
+                    (labels.update && labels.update.dx !== undefined)) return;
+                L.encode = Object.assign({}, encode, {labels: Object.assign({}, labels,
+                    {update: Object.assign({}, labels.update, {dx: fit})})});
+            });
+            (g.marks || []).forEach(walk);
+        })(vg);
+    },
+
     // Each top or bottom symbol legend of `view` as drawn, in the drawing's
     // layout px: its key, its entries' count, total and widest width, the
     // narrowest gap between neighbours in a row (null with one column),
@@ -862,7 +888,12 @@ window.AoV = window.AoV || {
     //    under a column of row names is theirs too (_bandLegendsPast,
     //    _legendFramePatch). An authored `orient` stays: only where the
     //    legend starts changes;
-    // 4. long labels break onto two lines at the space nearest their middle
+    // 4. a legend title that still reaches past the frame (on a moved or
+    //    authored top/bottom legend after step 3, or an authored side legend)
+    //    breaks at its spaces into the fewest lines that fit
+    //    (_legendTitleBreakAt, _legendTitleBreaksPatch; snag
+    //    continuous-colou-6ebf7c55, design 14h801u);
+    // 5. long labels break onto two lines at the space nearest their middle
     //    (_labelBreakAt, _labelBreaksPatch): the category labels of a left or
     //    right axis, the labels of a legend beside the plot or one whose
     //    entries reach past the frame, and a facet panel's label wider than
@@ -886,6 +917,7 @@ window.AoV = window.AoV || {
         if (!view) return false;
         var budget = info.budget, rem = self._fitRemedies[id] = self._fitRemedies[id] || {};
         var titles = self._remedyFor(id, 'titleBreak', budget), titleAt;
+        var legendTitles = self._remedyFor(id, 'legendTitleBreak', budget), legendTitleAt;
         if (!legendsOnly && !self._remedyFor(id, 'reflow', budget) && self._reflowRow((self._cur[id] || {}).spec)) {
             rem.reflow = {budget: budget};
         } else if (info.kind === 'wrap' || info.kind === 'row') {
@@ -898,6 +930,8 @@ window.AoV = window.AoV || {
             rem.titleBreak = {budget: titles ? titles.budget : budget, at: titleAt};
         } else if (!self._remedyFor(id, 'legendLeft', budget) && self._bandLegendsPast(view, budget)) {
             rem.legendLeft = {budget: budget};
+        } else if ((legendTitleAt = self._legendTitleBreakAt(id, view, info)) && !(legendTitles && legendTitleAt >= legendTitles.at)) {
+            rem.legendTitleBreak = {budget: legendTitles ? legendTitles.budget : budget, at: legendTitleAt};
         } else if (!self._remedyFor(id, 'breakAt', budget)) {
             var at = self._labelBreakAt(view, budget);
             if (!at) return false;
@@ -1682,6 +1716,83 @@ window.AoV = window.AoV || {
         })(vg);
     },
 
+    // The most characters a line of a legend title may keep so the legend
+    // fits its frame, or 0 when no breakable legend title pushes past the
+    // frame (snag continuous-colou-6ebf7c55, design 14h801u). Runs after
+    // legendTop and legendLeft, so a legend title that fits once moved above
+    // the plot or anchored to the figure's left edge stays on one line.
+    _legendTitleBreakAt: function(id, view, info) {
+        var self = this, pad = view.padding(), origin = view.origin(), left = pad.left || 0;
+        var right = info.budget - (pad.right || 0), rootB = view.scenegraph().root.bounds;
+        var drawing = rootB && !rootB.empty() ? rootB.width() + left + (pad.right || 0) : 0;
+        var overhang = drawing - info.budget;
+        var active = !!self._remedyFor(id, 'legendTitleBreak', info.budget), need = 0;
+        (function walk(node, x) {
+            var mark = node.mark, role = mark && mark.role;
+            if (role === 'legend') {
+                var title = null, tx = x, restX1 = Infinity, restX2 = -Infinity;
+                (function inspect(n, nx) {
+                    var m = n.mark;
+                    if (m && m.role === 'legend-title') {
+                        if (n.bounds && !n.bounds.empty() && n.opacity !== 0) { title = n; tx = nx; }
+                        return;
+                    }
+                    if (m && (m.role === 'legend-gradient' || m.role === 'legend-band' ||
+                            m.role === 'legend-symbol' || m.role === 'legend-label')) {
+                        if (n.bounds && !n.bounds.empty() && n.opacity !== 0) {
+                            restX1 = Math.min(restX1, nx + n.bounds.x1);
+                            restX2 = Math.max(restX2, nx + n.bounds.x2);
+                        }
+                        return;
+                    }
+                    var g = m && m.marktype === 'group';
+                    (n.items || []).forEach(function(c) { inspect(c, nx + (g ? n.x || 0 : 0)); });
+                })(node, x);
+                if (!title || (Array.isArray(title.text) && !active)) return;
+                var lines = [].concat(title.text), text = lines.join(' ');
+                if (!self._breakable(text)) return;
+                var x1 = tx + title.bounds.x1, x2 = tx + title.bounds.x2, w = x2 - x1;
+                if (!(w > 1)) return;
+                var restW = restX2 > restX1 ? restX2 - restX1 : 0;
+                var side = node.orient === 'left' || node.orient === 'right';
+                var past = x2 > right + 1 || (node.orient === 'left' && overhang > 1 && w > restW + 1);
+                if (!past) return;
+                var room = node.orient === 'left' ? Math.max(1, Math.min(right - x1, w - overhang)) :
+                    Math.max(1, right - x1);
+                // On a side legend, never wrap narrower than the rest of the
+                // legend unless the whole frame itself is narrower.
+                if (side && restW > 1) room = Math.max(room, Math.min(restW, right - left));
+                var chars = Math.max.apply(null, lines.map(function(l) { return String(l).length; }));
+                var at = Math.max(1, Math.floor(room * chars / w));
+                if (at < chars) {
+                    var wrapped = self._wrapTitle(text, at);
+                    if (Array.isArray(wrapped) && wrapped.join('\n') !== lines.join('\n')) {
+                        need = need ? Math.min(need, at) : at;
+                    }
+                }
+                return;
+            }
+            var group = mark && mark.marktype === 'group';
+            (node.items || []).forEach(function(child) { walk(child, x + (group ? node.x || 0 : 0)); });
+        })(view.scenegraph().root, left + origin[0]);
+        return need;
+    },
+
+    // The compile patch for the legendTitleBreak remedy: every breakable
+    // legend title longer than the remedy's line length is drawn on lines
+    // (_wrapTitle). A signal or authored array of lines stays as it is.
+    _legendTitleBreaksPatch: function(id, vg) {
+        var self = this, info = (self._computedWidths || {})[id];
+        var r = info && self._remedyFor(id, 'legendTitleBreak', info.budget);
+        if (!r) return;
+        (function walk(g) {
+            (g.legends || []).forEach(function(L) {
+                if (self._breakable(L.title)) L.title = self._wrapTitle(L.title, r.at);
+            });
+            (g.marks || []).forEach(function(m) { if (m.type === 'group') walk(m); });
+        })(vg);
+    },
+
     // Whether a view draws any data mark item (axes, legends and titles aside).
     _drawsMarks: function(view) {
         var drawn = false;
@@ -1744,8 +1855,7 @@ window.AoV = window.AoV || {
                 self._computedWidths[id].width = width;
                 applying = true;
                 passes++;
-                sigs.forEach(function(sig) { view.signal(sig, width); });
-                pending = view.resize().runAsync().then(function() {
+                pending = self._runWidth(view, sigs, width).then(function() {
                     applying = false;
                     if (!live()) return;
                     self._keepDrawingSize(self._elOf(id));
@@ -1776,12 +1886,139 @@ window.AoV = window.AoV || {
         if (!info || !corr || corr.width === undefined || corr.regime !== info.regime) return null;
         // A plot with an aspect changes its height with its width.
         if (this._aspectRatio(id, (this._cur[id] || {}).spec)) return null;
-        var sig = {top: 'width', facet: 'child_width', inner: 'child_width', encfacet: 'child_width'}[info.kind];
-        var sigs = sig ? [sig] : this._panelWidthSignals((this._results[id] || {}).vgSpec);
+        var sigs = this._widthSignalNames(info.kind, (this._results[id] || {}).vgSpec);
         if (!sigs || !sigs.length) return null;
         try {
             return sigs.every(function(s) { return typeof view.signal(s) === 'number'; }) ? sigs : null;
         } catch (e) { return null; }
+    },
+
+    // The names those signals have in a compiled spec of this kind.
+    _widthSignalNames: function(kind, vgSpec) {
+        var sig = {top: 'width', facet: 'child_width', inner: 'child_width', encfacet: 'child_width'}[kind];
+        return sig ? [sig] : this._panelWidthSignals(vgSpec);
+    },
+
+    // Runs a mounted view at another plot width, the whole of an in-place fit
+    // correction. Vega encodes every mark again for it, and most of that time
+    // went into each row's tooltip and aria description, texts no width
+    // changes: a three-panel stack of 17,000 rows took 65 ms, and 24 ms with
+    // its texts kept (snag in-place-width-c-ef30b93b). So the marks
+    // _keepTextsPatch found keep theirs (`aovKept`) while this pulse runs.
+    // Vega evaluates the pulse inside the `runAsync` call once no other run is
+    // under way, so this waits for one as `runAsync` does, and `_widthOnly`
+    // names the view for that call alone. A pulse that starts later still,
+    // behind a pending load, finds it cleared and encodes everything, and so
+    // does one that carries a change somebody else queued.
+    _widthOnly: null,
+    _runWidth: function(view, sigs, width) {
+        if (view._running) {
+            var self = this, next = function() { return self._runWidth(view, sigs, width); };
+            return view._running.then(next, next);
+        }
+        var queued = view._touched;
+        this._widthOnly = queued && queued.length === 0 ? view : null;
+        try {
+            sigs.forEach(function(sig) { view.signal(sig, width); });
+            return view.resize().runAsync();
+        } finally {
+            this._widthOnly = null;
+        }
+    },
+
+    // The compile patch for _runWidth: a data mark's tooltip and description
+    // stay as they are in a pulse that only changes the plot width. Only
+    // texts read from the mark's own row through _ROW_FUNCTIONS are kept,
+    // and none of them where a row is itself computed from the width
+    // (_rowsReadWidth) or is another mark's item.
+    _keepTextsPatch: function(id, vg) {
+        var self = this, info = (self._computedWidths || {})[id];
+        var sigs = info && self._widthSignalNames(info.kind, vg);
+        if (!sigs || !sigs.length || typeof vega === 'undefined' || !vega.expressionFunction ||
+            !vega.parseExpression || self._rowsReadWidth(vg, sigs)) return;
+        if (!self._keptRegistered) {
+            vega.expressionFunction('aovKept', function(item, channel) {
+                return self._widthOnly !== null && self._widthOnly === this.context.dataflow && item[channel] !== undefined;
+            });
+            self._keptRegistered = true;
+        }
+        (function walk(group, outer) {
+            var rows = Object.create(outer);
+            if (group.from && group.from.facet) rows[group.from.facet.name] = true;
+            (group.data || []).forEach(function(d) { rows[d.name] = true; });
+            (group.marks || []).forEach(function(m) {
+                if (m.type === 'group') { walk(m, rows); return; }
+                var update = m.encode && m.encode.update;
+                if (!update || (m.from && m.from.data && !rows[m.from.data])) return;
+                ['tooltip', 'description'].forEach(function(channel) {
+                    var rules = [].concat(update[channel] || []);
+                    // A text with no expression costs nothing to set again.
+                    if (!rules.some(function(r) { return r.signal !== undefined; })) return;
+                    if (!rules.every(function(r) {
+                        return (r.test === undefined || self._readsRowOnly(r.test)) &&
+                            (r.signal !== undefined ? self._readsRowOnly(r.signal) : r.value !== undefined);
+                    })) return;
+                    update[channel] = [{test: "aovKept(item, '" + channel + "')", signal: 'item.' + channel}].concat(rules);
+                });
+            });
+        })(vg, Object.create(null));
+    },
+
+    // Whether a Vega expression reads nothing but `datum`: no signal, scale,
+    // dataset or item, and no function whose result can change between runs,
+    // as `datetime()` without arguments, the current time, does.
+    _ROW_FUNCTIONS: ('isArray isBoolean isDate isDefined isFinite isNaN isNumber isObject isString isValid ' +
+        'toBoolean toDate toNumber toString format timeFormat utcFormat timeUnitSpecifier ' +
+        'if length join indexof lastindexof slice reverse lower upper pad trim truncate replace split substring parseFloat parseInt ' +
+        'abs ceil floor round max min pow sqrt exp log clamp ' +
+        'datetime utc date day hours minutes month quarter seconds milliseconds time week dayofyear year ' +
+        'utcdate utcday utchours utcminutes utcmonth utcquarter utcseconds utcmilliseconds utcweek utcdayofyear utcyear').split(' '),
+    _ROW_CONSTANTS: ['datum', 'NaN', 'E', 'LN2', 'LN10', 'LOG2E', 'LOG10E', 'PI', 'SQRT1_2', 'SQRT2', 'MAX_VALUE', 'MIN_VALUE'],
+    _readsRowOnly: function(expr) {
+        var self = this;
+        var ok = function(node) {
+            if (!node || typeof node !== 'object') return true;
+            if (Array.isArray(node)) return node.every(ok);
+            switch (node.type) {
+                case 'Literal': return true;
+                case 'Identifier': return self._ROW_CONSTANTS.indexOf(node.name) !== -1;
+                case 'MemberExpression': return ok(node.object) && (!node.computed || ok(node.property));
+                case 'CallExpression':
+                    return node.callee.type === 'Identifier' && self._ROW_FUNCTIONS.indexOf(node.callee.name) !== -1 &&
+                        node.arguments.length > 0 && ok(node.arguments);
+                case 'ObjectExpression': return node.properties.every(function(p) { return ok(p.value); });
+                case 'ArrayExpression': return ok(node.elements);
+                case 'UnaryExpression': return ok(node.argument);
+                case 'BinaryExpression': case 'LogicalExpression': return ok(node.left) && ok(node.right);
+                case 'ConditionalExpression': return ok(node.test) && ok(node.consequent) && ok(node.alternate);
+                default: return false;
+            }
+        };
+        try { return ok(vega.parseExpression(expr)); } catch (e) { return false; }
+    },
+
+    // Whether a dataset of the compiled spec is computed from one of the
+    // width signals, directly, through another signal or through a scale.
+    // It matches words, so a field that shares such a name also counts.
+    _rowsReadWidth: function(vg, sigs) {
+        var reads = Object.create(null), signals = [], transforms = [];
+        sigs.concat('scale', 'invert', 'range', 'bandwidth', 'bandspace', 'gradient', 'copy', 'item', 'group',
+            'containerSize', 'windowSize').forEach(function(n) { reads[n] = true; });
+        (function walk(g) {
+            (g.signals || []).forEach(function(s) {
+                signals.push([s.name, JSON.stringify([s.init, s.update, s.on]).match(/[A-Za-z_$][\w$]*/g) || []]);
+            });
+            (g.data || []).forEach(function(d) { if (d.transform) transforms.push(d.transform); });
+            (g.marks || []).forEach(function(m) { if (m.type === 'group') walk(m); });
+        })(vg);
+        var known = function(w) { return reads[w]; };
+        for (var more = true; more;) {
+            more = false;
+            signals.forEach(function(s) {
+                if (!reads[s[0]] && s[1].some(known)) more = reads[s[0]] = true;
+            });
+        }
+        return transforms.some(function(t) { return (JSON.stringify(t).match(/[A-Za-z_$][\w$]*/g) || []).some(known); });
     },
 
     // The signals a composition's panels read their width from, one per
@@ -2988,7 +3225,7 @@ window.AoV = window.AoV || {
         // plot's sizing record and its theme key as they were.
         var build = function(budget, plan, look) {
             var widths = self._computedWidths || {}, sized = widths[id], unmeasured = self._unmeasured[id];
-            var s = self._withDescription(el, self._bindDodge(self._capTicks(id, self._withSelected(id, self._withSelect(id, self._withHighlight(id, self._withIntervals(id, self._applyResponsiveWidth(id, self._cloneSpec(cur.spec, false), budget))))))));
+            var s = self._withDescription(el, self._bindDodge(self._keptNice(self._capTicks(id, self._withSelected(id, self._withSelect(id, self._withHighlight(id, self._withIntervals(id, self._applyResponsiveWidth(id, self._cloneSpec(cur.spec, false), budget)))))))));
             self._distinctTooltips(s);
             if (look) {
                 if (sized === undefined) delete widths[id]; else widths[id] = sized;
@@ -3002,8 +3239,14 @@ window.AoV = window.AoV || {
             if (self._embedTok[id] !== tok) return Promise.resolve();
             // Host theme, read now: a theme change re-runs this embed.
             var built = build(budget, plan, null), s = built.spec, embedOpts = built.opts;
-            // The same drawing in other colours, for the image download.
-            var again = function(look) { return build(budget, plan, look); };
+            // The same drawing in other colours, for the image download,
+            // with the shown drawing's padding (a light page's image is the
+            // shown view's own).
+            var again = function(look) {
+                var drawing = build(budget, plan, look);
+                self._captionedPadding(el, drawing.spec, drawing.opts);
+                return drawing;
+            };
             var fonts = self._fontsPending((s.config && s.config.font) || (embedOpts.config && embedOpts.config.font));
             // Per-panel axis titles (src/panel_labels.jl): the tooltip names
             // each panel's title, through a handler vega-embed installs
@@ -3020,6 +3263,8 @@ window.AoV = window.AoV || {
         var render = function(s, embedOpts, again) {
             // Superseded while its font loaded.
             if (self._embedTok[id] !== tok) return Promise.resolve();
+            // Measured in the loaded font.
+            self._captionedPadding(el, s, embedOpts);
             // Replace (not leak) the previous view
             self._finalizeView(id);
             // Only the latest embed registers its view; one that resolves after
@@ -3596,6 +3841,94 @@ window.AoV = window.AoV || {
         }
         if (this._uaFont === undefined) this._uaFont = computed('fontFamily', 'initial');
         return cs.fontFamily && cs.fontFamily !== this._uaFont ? cs.fontFamily : null;
+    },
+    // A plot in a captioned figure (`with_plot_caption`) keeps below its
+    // drawing's lowest text only the room that text's letters need. Vega
+    // leaves 5 px of padding inside the drawing on every side; below a
+    // captioned plot the figure's own spacing follows (its margin, its data
+    // preview, its frame controls), and the 5 px left the plot 3 px further
+    // from the next heading than the hand-made pictures it replaces (snag
+    // captioned-chart-f437c1ac, decision 0eyygsl). The bottom padding is how
+    // far the page font's letters reach below Vega's text box (_textOverhang),
+    // over every font and text size the plot uses, plus 1 px for edge
+    // smoothing: 2 px for 12 px titles in a common sans-serif. The top and
+    // the sides keep Vega's 5 px: the heading above already stands as far
+    // from the plot as in the pictures. A spec, its config or the embed
+    // config that states `padding` keeps it, and a browser that cannot
+    // measure text keeps Vega's 5 px. Uncaptioned plots, `vsave` files and
+    // report images are drawn as before.
+    _CAPTION_PAD: 5,
+    _captionedPadding: function(el, spec, opts) {
+        if (!el || typeof el.closest !== 'function' || !el.closest('figure.captioned')) return;
+        var cfg = spec.config, own = opts && opts.config;
+        if (spec.padding !== undefined || (cfg && cfg.padding !== undefined) || (own && own.padding !== undefined)) return;
+        // Vega-Lite's default text sizes, for text the spec does not size.
+        var sizes = {10: true, 11: true, 12: true, 13: true}, fonts = {};
+        this._textStyles(spec, sizes, fonts);
+        if (own) this._textStyles(own, sizes, fonts);
+        // The plot's font, as _fontsPending reads it, else Vega's.
+        var font = (cfg && typeof cfg.font === 'string' && cfg.font) || (own && typeof own.font === 'string' && own.font) || 'sans-serif';
+        fonts[font] = true;
+        var need = 0, self = this;
+        var measured = Object.keys(fonts).every(function(f) {
+            return Object.keys(sizes).every(function(h) {
+                var over = self._textOverhang(f, +h);
+                if (over === null) return false;
+                need = Math.max(need, over);
+                return true;
+            });
+        });
+        if (!measured) return;
+        var pad = this._CAPTION_PAD;
+        spec.padding = {top: pad, left: pad, right: pad, bottom: need + 1};
+    },
+    // The text sizes and fonts a spec states, anywhere but in its data and
+    // AoV's records (`_aov`, `_aovSummary`): every `…fontSize` and every
+    // `font`, `labelFont`, `titleFont` and `subtitleFont` (a number or a
+    // string, or a Vega `{value: …}`), in its config, its marks, its guides
+    // and its encodings.
+    _textStyles: function(node, sizes, fonts) {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) {
+            for (var i = 0; i < node.length; i++) this._textStyles(node[i], sizes, fonts);
+            return;
+        }
+        for (var k in node) {
+            if (!Object.prototype.hasOwnProperty.call(node, k) || k === 'data' || k === 'datasets' ||
+                    k === '_aov' || k === '_aovSummary') continue;
+            var v = node[k], val = v && typeof v === 'object' && !Array.isArray(v) ? v.value : v;
+            if (/fontsize$/i.test(k)) {
+                if (typeof val === 'number' && val > 0 && isFinite(val)) sizes[val] = true;
+            } else if (/^(font|labelFont|titleFont|subtitleFont)$/.test(k)) {
+                if (typeof val === 'string' && val) fonts[val] = true;
+            } else this._textStyles(v, sizes, fonts);
+        }
+    },
+    // How many whole pixels the lowest letters of `h` px text in `font`
+    // (regular or bold) reach below Vega's box for that text, 0 when the box
+    // holds them; null when this browser cannot measure text. Vega's box for
+    // a line of text ends h − round(0.8·h) below its baseline
+    // (vega-scenegraph's text bounds); its letters end where the font's
+    // descenders and brackets do.
+    _OVERHANG_TEXT: 'gjpqy()[]{}|',
+    _textOverhang: function(font, h) {
+        var ctx = this._measureCtx;
+        if (ctx === undefined) {
+            var canvas = typeof document !== 'undefined' && document.createElement('canvas');
+            ctx = this._measureCtx = (canvas && canvas.getContext && canvas.getContext('2d')) || null;
+        }
+        if (!ctx) return null;
+        var box = h - Math.round(0.8 * h), over = 0, weights = ['', 'bold '];
+        for (var i = 0; i < weights.length; i++) {
+            var weight = weights[i];
+            // An invalid font leaves ctx.font as it was: sans-serif.
+            ctx.font = weight + h + 'px sans-serif';
+            ctx.font = weight + h + 'px ' + font;
+            var below = ctx.measureText(this._OVERHANG_TEXT).actualBoundingBoxDescent;
+            if (typeof below !== 'number' || !isFinite(below)) return null;
+            over = Math.max(over, Math.ceil(below - box));
+        }
+        return over;
     },
     // `a, rgb(1, 2, 3), b` → ['a', 'rgb(1, 2, 3)', 'b']: commas inside
     // parentheses belong to their colour.
@@ -5046,11 +5379,17 @@ window.AoV = window.AoV || {
         return ok ? sets : null;
     },
 
-    // Inline row arrays in `spec` (`data.values`, `datasets[name]`) in a
-    // deterministic traversal order. Two specs with the same `_structureKey`
-    // visit the exact same slots in the exact same order.
-    _dataSlots: function(spec) {
-        var slots = [];
+    _primitiveTicks: function(vals) {
+        if (!Array.isArray(vals)) return false;
+        for (var i = 0; i < vals.length; i++) {
+            if (vals[i] !== null && typeof vals[i] === 'object') return false;
+        }
+        return true;
+    },
+    // Visit the parts omitted from _structureKey in a stable order, once per
+    // spec. Keep inline tables by reference and never descend into their rows.
+    _swapInputs: function(spec) {
+        var self = this, slots = [], ticks = [], domains = [];
         (function walk(v) {
             if (!v || typeof v !== 'object') return;
             if (Array.isArray(v)) {
@@ -5061,44 +5400,16 @@ window.AoV = window.AoV || {
             for (var i = 0; i < keys.length; i++) {
                 var k = keys[i], x = v[k];
                 if (k === '_aov' || k === '_aovSummary') continue;
-                if (k === 'data' && x && typeof x === 'object' && !Array.isArray(x)) {
-                    if (Array.isArray(x.values)) slots.push(x.values);
-                    else walk(x);
-                } else if (k === 'datasets' && x && typeof x === 'object' && !Array.isArray(x)) {
-                    var names = Object.keys(x).sort();
-                    for (var j = 0; j < names.length; j++) {
-                        if (Array.isArray(x[names[j]])) slots.push(x[names[j]]);
-                    }
-                } else {
-                    walk(x);
+                if (k === 'data' && x && !Array.isArray(x) && Array.isArray(x.values)) {
+                    slots.push(x.values);
+                    continue;
                 }
-            }
-        })(spec);
-        return slots;
-    },
-    // Extract the two row-derived encoding families that `_structureKey` blanks:
-    // listed axis tick values (`_ticksBlanked`) and fixed two-number scale
-    // domains (`_domainsBlanked`). Walks only the spec shell (skips inline rows).
-    _primitiveTicks: function(vals) {
-        if (!Array.isArray(vals)) return false;
-        for (var i = 0; i < vals.length; i++) {
-            if (vals[i] !== null && typeof vals[i] === 'object') return false;
-        }
-        return true;
-    },
-    _specBlanked: function(spec) {
-        var self = this, ticks = [], domains = [];
-        (function walk(v) {
-            if (!v || typeof v !== 'object') return;
-            if (Array.isArray(v)) {
-                for (var i = 0; i < v.length; i++) walk(v[i]);
-                return;
-            }
-            var keys = Object.keys(v).sort();
-            for (var i = 0; i < keys.length; i++) {
-                var k = keys[i], x = v[k];
-                if (k === '_aov' || k === '_aovSummary' || k === 'datasets') continue;
-                if (k === 'data' && x && typeof x === 'object' && !Array.isArray(x) && Array.isArray(x.values)) continue;
+                if (k === 'datasets' && x && typeof x === 'object' && !Array.isArray(x)) {
+                    Object.keys(x).sort().forEach(function(name) {
+                        if (Array.isArray(x[name])) slots.push(x[name]);
+                    });
+                    continue;
+                }
                 if (k === 'encoding' && x && typeof x === 'object' && !Array.isArray(x)) {
                     var chs = Object.keys(x).sort();
                     for (var j = 0; j < chs.length; j++) {
@@ -5121,7 +5432,7 @@ window.AoV = window.AoV || {
                 walk(x);
             }
         })(spec);
-        return {ticks: ticks, domains: domains};
+        return {slots: slots, ticks: ticks, domains: domains};
     },
     // Reduce a compiled legend scale's domain emptiness test (`_legendDomainEmpty`)
     // to the inline root dataset names that must all be empty for the legend
@@ -5154,6 +5465,36 @@ window.AoV = window.AoV || {
         }
         return false;
     },
+    // Vega-Lite can coalesce equal inline tables. Use its own comparison,
+    // independent of row count and object key order. Only index by content
+    // when several sources have the requested length. A hash can narrow the
+    // search but never proves equality: ties (e.g. distinct named sources)
+    // and collisions leave the mapping to the compiler.
+    _mergedSlots: function(slots, primary, missing) {
+        var byLength = new Map(), merged = [];
+        primary.forEach(function(i) {
+            var n = slots[i].length;
+            if (!byLength.has(n)) byLength.set(n, []);
+            byLength.get(n).push(i);
+        });
+        for (var i of missing) {
+            var rows = slots[i], candidates = byLength.get(rows.length);
+            if (!candidates) return null;
+            if (Array.isArray(candidates) && candidates.length > 1) {
+                var index = new Map();
+                candidates.forEach(function(j) {
+                    var key = vegaLite.hash(slots[j]);
+                    index.set(key, index.has(key) ? null : j);
+                });
+                byLength.set(rows.length, index);
+                candidates = index;
+            }
+            var j = Array.isArray(candidates) ? candidates[0] : candidates.get(vegaLite.hash(rows));
+            if (j == null || !vegaLite.deepEqual(rows, slots[j])) return null;
+            merged.push({slot: i, primary: j});
+        }
+        return merged;
+    },
     // Capture the embed-time mapping from `curSpec`'s inline data slots to the
     // compiled Vega datasets, plus legend-emptiness checks and any lone bound
     // continuous-domain signal, so `_swapData` can swap rows without calling
@@ -5164,32 +5505,20 @@ window.AoV = window.AoV || {
         if (!curSpec || !vg) return null;
         if (self._framed(curSpec)) return null;
         if (typeof (self._embedOpts[id] || {}).patch === 'function') return null;
-        var slots = self._dataSlots(curSpec);
+        var blanked = self._swapInputs(curSpec), slots = blanked.slots;
         var vgSources = (vg.data || []).filter(function(d) { return Array.isArray(d.values); });
-        var slotForSource = new Array(vgSources.length);
-        var sourceForSlot = new Array(slots.length);
-        for (var i = 0; i < vgSources.length; i++) {
-            var idx = slots.indexOf(vgSources[i].values);
-            if (idx === -1 || sourceForSlot[idx] !== undefined) return null;
-            slotForSource[i] = idx;
-            sourceForSlot[idx] = i;
-        }
-        // Any remaining slot was deduplicated by Vega-Lite against an earlier
-        // equal slot. Record small deduplicated slots (e.g. 1-row reference lines
-        // or empty placeholders) and re-verify equality on each swap; bail out
-        // for large deduplicated tables.
-        var merged = [];
-        for (var i = 0; i < slots.length; i++) {
-            if (sourceForSlot[i] !== undefined) continue;
-            if (slots[i].length > 16) return null;
-            var key = JSON.stringify(slots[i]), primary = -1;
-            for (var j = 0; j < i; j++) {
-                if (sourceForSlot[j] === undefined || slots[j].length !== slots[i].length) continue;
-                if (JSON.stringify(slots[j]) === key) { primary = j; break; }
-            }
-            if (primary === -1) return null;
-            merged.push({slot: i, primary: primary});
-        }
+        var slotForSource = new Array(vgSources.length), byRows = new Map(), missing = [];
+        vgSources.forEach(function(d, i) { byRows.set(d.values, i); });
+        if (byRows.size !== vgSources.length) return null;
+        slots.forEach(function(rows, i) {
+            if (byRows.has(rows)) {
+                slotForSource[byRows.get(rows)] = i;
+                byRows.delete(rows);
+            } else missing.push(i);
+        });
+        if (byRows.size) return null;
+        var merged = missing.length ? self._mergedSlots(slots, slotForSource, missing) : [];
+        if (!merged) return null;
         var sources = vgSources.map(function(d, i) {
             return {name: d.name, format: d.format || null, slot: slotForSource[i]};
         });
@@ -5204,7 +5533,6 @@ window.AoV = window.AoV || {
                 if (dep !== false) legendChecks.push(dep);
             });
         });
-        var blanked = self._specBlanked(curSpec);
         var singleTicks = null;
         var tickLists = self._axisTicks(vg), tickScales = Object.keys(tickLists);
         if (tickScales.length === 1 && tickLists[tickScales[0]].ticks) {
@@ -5253,11 +5581,11 @@ window.AoV = window.AoV || {
     _planSwap: function(id, view, spec, plan) {
         var self = this, cur = self._cur[id];
         if (!cur || !cur.spec) return null;
-        var slots = self._dataSlots(spec);
+        var now = self._swapInputs(spec), slots = now.slots;
         if (slots.length !== plan.slotCount) return null;
         for (var i = 0; i < plan.merged.length; i++) {
             var m = plan.merged[i], a = slots[m.slot], b = slots[m.primary];
-            if (a.length > 16 || a.length !== b.length || JSON.stringify(a) !== JSON.stringify(b)) return null;
+            if (!vegaLite.deepEqual(a, b)) return null;
         }
         if (plan.legendChecks.length) {
             var emptyByName = {};
@@ -5272,7 +5600,7 @@ window.AoV = window.AoV || {
                 }
             }
         }
-        var now = self._specBlanked(spec), prev = self._specBlanked(cur.spec);
+        var prev = self._swapInputs(cur.spec);
         var signals = [];
         if (JSON.stringify(now.ticks) !== JSON.stringify(prev.ticks)) {
             if (!plan.singleTicks || !now.ticks.length) return null;
@@ -5337,11 +5665,11 @@ window.AoV = window.AoV || {
         } else {
             var vg, opts = self._embedOpts[id] || {};
             try {
-                // Each listing axis states its tick count, as the embed's spec
-                // does (_capTicks).
+                // Each listing axis states its tick count, and an authored y
+                // `nice` is marked, as in the embed's spec (_capTicks, _keptNice).
                 // With the intervals filter the embed added, which can number
                 // the datasets differently (_withIntervals).
-                vg = vegaLite.compile(self._listedTicks(self._withIntervals(id, self._cloneSpec(spec, false))),
+                vg = vegaLite.compile(self._keptNice(self._listedTicks(self._withIntervals(id, self._cloneSpec(spec, false)))),
                     {logger: vega.logger(vega.None)}).spec;
                 if (typeof opts.patch === 'function') vg = opts.patch(vg);
             } catch (e) { return false; }
@@ -5554,23 +5882,41 @@ window.AoV = window.AoV || {
     // keeps its natural domain (`<scale>_aov_natural`, with its `zero` and
     // `domainMid`), so `updateData` rows re-decide it. A raw domain (the
     // reader's pan/zoom, a legend zoom, a paint tie) still overrides it.
+    // The y range of the hand-made explainer pictures (`extent`,
+    // BayesianRegressionReports explainers/page/plot.js; snag
+    // `caesium-y-range-0d1df633`, decision `06b36cb`): with `air` (a pair of
+    // fractions, [0.05, 0.05] unless `config(axis=(; yautolimitmargin))`
+    // sets it), a y scale (one a mark's y, y2 or yc reads) whose range
+    // Vega-Lite would round out (`nice: true`, its default) instead takes
+    // the rows' extent, with zero where the scale includes it, plus that
+    // fraction of the span at each end that is not at zero, and is not
+    // rounded out. An end at zero stays there, so bars and areas still
+    // stand on the frame; Makie (`sdraw`) adds the same 5% at both ends.
+    // Vega's own `padding` cannot do it: it counts pixels and moves an end
+    // at zero. The extent is the copy's (`<scale>_aov_natural`), so new rows
+    // re-decide it, a single value is still widened as above, and the tick
+    // rule (`_tickRulePatch`) then picks its step on this range, as the
+    // pictures do. An authored `nice` (true is compiled as 10 for this,
+    // `_keptNice`), domain, `domainMin`/`domainMax`, a binned, log or time
+    // scale and a raw Vega spec (`air` null) keep Vega's range. The
+    // fractions are read from one signal, `aov_y_air`.
     // LOCKSTEP: nonsingular_limits (AlgebraOfGraphics src/algebra/layers.jl),
-    // expandlimits (Makie src/makielayout/blocks/axis.jl), and the copies a
-    // `vsave` file and a bare `to_html(spec)` page run, which load no runtime:
-    // `_singular_domain_patch!` and `_SINGULAR_DOMAIN_JS` (src/singular_domain.jl;
-    // test/singular_domain.jl checks the three write the same Vega).
-    _SINGULAR_POSITION: ['x', 'x2', 'xc', 'y', 'y2', 'yc'],
-    _SINGULAR_PAINT: ['fill', 'stroke'],
-    _singularDomainPatch: function(vg) {
-        var self = this, roles = {};
+    // expandlimits (Makie src/makielayout/blocks/axis.jl) and the Julia
+    // patch for vsave (src/singular_domain.jl). Bare pages embed the marked
+    // functions directly (src/js_runtime.jl). Keep them self-contained.
+    _Y_AIR_DEFAULT: [0.05, 0.05],
+    /* standalone */ _singularDomainPatch: function(vg, air) {
+        var airSignal = 'aov_y_air', roles = {}, ys = {}, aired = false;
+        var channels = [[['x', 'x2', 'xc', 'y', 'y2', 'yc'], 'position'], [['fill', 'stroke'], 'paint']];
         (function walk(g) {
             (g.marks || []).forEach(function(m) {
                 if (m.type === 'group') walk(m);
                 var u = (m.encode && m.encode.update) || {};
-                [[self._SINGULAR_POSITION, 'position'], [self._SINGULAR_PAINT, 'paint']].forEach(function(r) {
+                channels.forEach(function(r) {
                     r[0].forEach(function(p) {
                         [].concat(u[p] || []).forEach(function(e) {
                             if (e && typeof e.scale === 'string' && !roles[e.scale]) roles[e.scale] = r[1];
+                            if (e && typeof e.scale === 'string' && (p === 'y' || p === 'y2' || p === 'yc')) ys[e.scale] = true;
                         });
                     });
                 });
@@ -5590,16 +5936,125 @@ window.AoV = window.AoV || {
                     var centred = role === 'position' || s.domainMid != null;
                     var lo = centred ? '(' + v + ' === 0 ? -1 : ' + v + ' - abs(' + v + '))' : 'min(' + v + ', 0)';
                     var hi = centred ? '(' + v + ' === 0 ? 1 : ' + v + ' + abs(' + v + '))' : '(' + v + ' === 0 ? 1 : max(' + v + ', 0))';
-                    s.domainMin = {signal: one + lo + ' : null'};
-                    s.domainMax = {signal: one + hi + ' : null'};
+                    var otherwise = {lo: 'null', hi: 'null'};
+                    if (air && role === 'position' && ys[s.name] && s.nice === true && !s.bins && s.domainMid == null) {
+                        var w = 'peek(' + D + ')', span = '(' + w + ' - ' + v + ')';
+                        var spread = 'isFinite(' + v + ') && isFinite(' + w + ') && ' + v + ' < ' + w + ' ? ';
+                        otherwise.lo = spread + '(' + v + ' === 0 ? 0 : ' + v + ' - ' + airSignal + '[0] * ' + span + ') : null';
+                        otherwise.hi = spread + '(' + w + ' === 0 ? 0 : ' + w + ' + ' + airSignal + '[1] * ' + span + ') : null';
+                        s.nice = false;
+                        aired = true;
+                    }
+                    s.domainMin = {signal: one + lo + ' : ' + otherwise.lo};
+                    s.domainMax = {signal: one + hi + ' : ' + otherwise.hi};
                 }
                 out.push(s);
                 return out;
             }, []);
             (g.marks || []).forEach(function(m) { if (m.type === 'group') walk(m); });
         })(vg);
+        if (aired && !(vg.signals || []).some(function(sig) { return sig.name === airSignal; }))
+            (vg.signals = vg.signals || []).push({name: airSignal, value: air.slice()});
         return vg;
+    } /* end standalone */,
+    // The y air of a spec (see above): its `config(axis=(; yautolimitmargin))`
+    // (`_aov.yAir`), or 5% at each end; none for a raw Vega spec, whose
+    // scales are its author's, or a framed plot, whose frames share the
+    // range their plan fixes (`_withFrame`).
+    _yAir: function(spec, opts) {
+        if (this._isVegaSpec(spec, opts) || this._framed(spec)) return null;
+        var a = spec && spec._aov && spec._aov.yAir;
+        return (Array.isArray(a) && a.length === 2 ? a : this._Y_AIR_DEFAULT).slice();
     },
+    // Before the compile: an authored `nice: true` on a y scale is written
+    // as 10 (the count Vega's `true` uses), so the compiled scale tells it
+    // from Vega-Lite's default `nice` and keeps it (`_singularDomainPatch`).
+    // LOCKSTEP: `_with_kept_nice` (src/y_range.jl).
+    _keptNice: function(node) {
+        if (!node || typeof node !== 'object') return node;
+        var self = this, y = node.encoding && node.encoding.y, sc = y && y.scale;
+        if (sc && typeof sc === 'object' && sc.nice === true) sc.nice = 10;
+        ['layer', 'hconcat', 'vconcat', 'concat'].forEach(function(key) {
+            if (Array.isArray(node[key])) node[key].forEach(function(sub) { self._keptNice(sub); });
+        });
+        self._keptNice(node.spec);
+        return node;
+    },
+
+    // The x axis line at y = 0, as the hand-made explainer pictures draw it
+    // (`Y(clamp(0, lo, hi))`, BayesianRegressionReports explainers/page/plot.js;
+    // snag `caesium-y-range-0d1df633`, decision `06b36cb`): where a plot's
+    // y range holds zero above its bottom edge, its x axis line stands at
+    // zero, and its tick marks and labels stay at the bottom. Each plot (a
+    // single view, a layer, a concat panel, a facet cell: a group whose
+    // marks read one x scale and one continuous y scale) gets a line-only
+    // copy of its bottom x axis, whose line is drawn at `scale(y, 0)` only
+    // while zero is in that range, and the axis's own line shows only while
+    // it is not. So a plot whose range stays above zero (or whose zero is its
+    // bottom edge) draws what it drew; new rows, a resize and a zoom move or
+    // hide the line in the view. A facet's axis sits under its last cell
+    // (Vega-Lite's footer): each cell gets its line when the cells share
+    // their y scale. An axis without a line (`domain: false`, also through
+    // `config`) gives a copy without one. `config(axis=(; xaxisposition=:bottom))`
+    // (`_aov.zeroLine` false) keeps the line at the bottom.
+    // A group that takes its parent's size (a series in Vega-Lite's
+    // `pathgroup`) is part of its parent's plot.
+    // LOCKSTEP: `_zero_line_patch!` (src/y_range.jl).
+    _zeroLineOn: function(spec) { return !(spec && spec._aov && spec._aov.zeroLine === false); },
+    /* standalone */ _zeroLinePatch: function(vg) {
+        var types = ['linear', 'pow', 'sqrt', 'symlog'], top = {}, groups = [];
+        (vg.scales || []).forEach(function(s) { top[s.name] = s; });
+        var inner = function(m) {
+            var u = (m.encode && m.encode.update) || {};
+            return ['width', 'height'].every(function(k) { return u[k] && u[k].field && u[k].field.group === k; });
+        };
+        (function walk(g, scales) {
+            var own = Object.assign({}, scales);
+            (g.scales || []).forEach(function(s) { own[s.name] = s; });
+            var reads = {x: {}, y: {}};
+            (function read(h) {
+                (h.marks || []).forEach(function(m) {
+                    if (m.type === 'group') { if (inner(m)) read(m); return; }
+                    var u = (m.encode && m.encode.update) || {};
+                    [['x', 'x2', 'xc'], ['y', 'y2', 'yc']].forEach(function(ps, i) {
+                        ps.forEach(function(p) {
+                            [].concat(u[p] || []).forEach(function(e) {
+                                if (e && typeof e.scale === 'string') reads[i ? 'y' : 'x'][e.scale] = true;
+                            });
+                        });
+                    });
+                });
+            })(g);
+            groups.push({group: g, scales: own, x: Object.keys(reads.x), y: Object.keys(reads.y)});
+            (g.marks || []).forEach(function(m) { if (m.type === 'group' && !inner(m)) walk(m, own); });
+        })(vg, {});
+        var main = function(a, X) { return a.scale === X && a.orient === 'bottom' && a.grid !== true; };
+        var footers = [];
+        groups.forEach(function(p) { (p.group.axes || []).forEach(function(a) { if (a.orient === 'bottom' && a.grid !== true) footers.push(a); }); });
+        var hidden = [];
+        groups.forEach(function(p) {
+            if (p.x.length !== 1 || p.y.length !== 1) return;
+            var X = p.x[0], Y = p.y[0], ys = p.scales[Y];
+            if (!ys || types.indexOf(ys.type || 'linear') === -1) return;
+            var axes = (p.group.axes || []).filter(function(a) { return main(a, X); });
+            if (!axes.length && top[Y] === ys) axes = footers.filter(function(a) { return a.scale === X; });
+            if (axes.length !== 1 || axes[0].domain === false) return;
+            var a = axes[0], N = JSON.stringify(Y), R = 'range(' + N + ')', y0 = 'scale(' + N + ', 0)';
+            var hi = 'max(' + R + '[0], peek(' + R + '))', lo = 'min(' + R + '[0], peek(' + R + '))';
+            var at = 'isFinite(' + y0 + ') && ' + y0 + ' >= ' + lo + ' && ' + y0 + ' < ' + hi;
+            var line = {scale: X, orient: 'bottom', grid: false, labels: false, ticks: false, aria: false,
+                maxExtent: 0, minExtent: 0, offset: 0,
+                encode: {domain: {update: {y: {signal: at + ' ? ' + y0 + ' - ' + hi + ' : 0'}, opacity: {signal: at + ' ? 1 : 0'}}}}};
+            Object.keys(a).forEach(function(k) { if (/^domain/.test(k) || k === 'translate' || k === 'style' || k === 'zindex') line[k] = a[k]; });
+            (p.group.axes = p.group.axes || []).push(line);
+            if (hidden.indexOf(a) === -1) {
+                hidden.push(a);
+                var enc = a.encode = Object.assign({}, a.encode), dom = enc.domain = Object.assign({}, enc.domain);
+                dom.update = Object.assign({}, dom.update, {opacity: {signal: at + ' ? 0 : 1'}});
+            }
+        });
+        return vg;
+    } /* end standalone */,
 
     // AoV's automatic pan/zoom (the `grid` selection bound to the scales,
     // `add_auto_interactivity!`) makes Vega-Lite clip every mark of its view
@@ -6100,7 +6555,11 @@ window.AoV = window.AoV || {
             if (typeof patch === 'function') vg = patch(vg);
             self._passiveMarks(vg);
             self._paintTiePatch(vg);
-            self._singularDomainPatch(vg);
+            self._singularDomainPatch(vg, self._yAir(spec, opts));
+            if (!self._isVegaSpec(spec, opts)) {
+                self._tickRulePatch(vg);
+                if (self._zeroLineOn(spec)) self._zeroLinePatch(vg);
+            }
             self._panZoomClip(vg);
             self._mapWheelPatch(vg);
             self._facetCellZoom(vg);
@@ -6121,12 +6580,14 @@ window.AoV = window.AoV || {
                 if (swapPlan) self._swapPlans[id] = swapPlan;
                 else delete self._swapPlans[id];
             }
+            if (!self._isVegaSpec(spec, opts)) self._gradientLabelsPatch(vg);
             self._legendColumnsPatch(id, vg);
             self._labelsUprightPatch(id, vg);
             self._labelsLevelPatch(id, vg);
             self._labelBreaksPatch(id, vg);
             self._legendFramePatch(id, vg);
             self._titleBreaksPatch(id, vg);
+            self._legendTitleBreaksPatch(id, vg);
             var zoom = self._mapZooms[id];
             if (zoom) (vg.signals || []).forEach(function(s) { if (s.name === self._AOV_ZOOM) s.value = zoom; });
             var live = self._liveRows[id] || {}, specRows = image ? {} : (self._specRows[id] = {});
@@ -6144,6 +6605,8 @@ window.AoV = window.AoV || {
                 var empty = self._emptyLegends(vg);
                 vg.legends = (vg.legends || []).filter(function(L) { return empty.indexOf(L) === -1; });
             }
+            // Last, so it reads the texts every patch above left.
+            if (!image) self._keepTextsPatch(id, vg);
             return vg;
         }});
     },
@@ -8185,8 +8648,16 @@ window.AoV = window.AoV || {
     // line is out of view (zoomed away) is hidden (row -1). The rows reach
     // the labels through the `aov_ref_rows` parameter; they are set only
     // when they change, so the redraw that follows settles.
+    // `visual(VLines; text_position=:inside)` labels (`__aov_ref_inside`)
+    // stand inside the plot area, 4 px right of their line, with rows
+    // stepping down; they are packed apart from the labels above the plot.
+    // One that would run past the plot's right edge stands left of its line
+    // instead (`aov_ref_left`), unless there is even less room on the left;
+    // a line on the right edge itself is still in view and keeps its label.
     _REF_ROWS: 'aov_ref_rows',
+    _REF_LEFT: 'aov_ref_left',
     _REF_GAP: 6,
+    _REF_INSIDE_DX: 4,
     _refPending: {},
     _refLabelsWatch: function(id, view) {
         var self = this;
@@ -8227,22 +8698,48 @@ window.AoV = window.AoV || {
             (item.items || []).forEach(walk);
         })(view.scenegraph().root);
         if (!panels.size) return;
-        var rows = {};
+        var currentLeft = null;
+        try { currentLeft = view.signal(self._REF_LEFT); } catch (err) { /* no inside labels */ }
+        var rows = {}, left = {}, dx = self._REF_INSIDE_DX;
         panels.forEach(function(items, g) {
             var width = g && typeof g.width === 'number' ? g.width : view.width();
-            var ends = [];
-            items.slice().sort(function(a, b) { return a.x - b.x; }).forEach(function(it) {
-                var key = it.datum.__aov_ref_key, b = it.bounds;
-                // In view: its line inside the plot (one at the right edge has no room).
-                if (!(it.x >= -0.5 && it.x < width - 0.5)) { if (!(key in rows)) rows[key] = -1; return; }
-                var r = 0;
-                while (r < ends.length && b.x1 < ends[r] + self._REF_GAP) r++;
-                ends[r] = b.x2;
-                rows[key] = Math.max(rows[key] === undefined ? -1 : rows[key], r);
+            // Each label's extent as it is to stand: above the plot as drawn;
+            // inside it from its line and measured width, so a label that
+            // changes side is packed where it goes, not where it was drawn.
+            var placed = [[], []];
+            items.forEach(function(it) {
+                var key = it.datum.__aov_ref_key, b = it.bounds, inside = it.datum.__aov_ref_inside === true;
+                // In view: its line inside the plot. One on the right edge has
+                // no room above the plot, but an inside label stands left of it.
+                if (!(it.x >= -0.5 && (inside ? it.x <= width + 0.5 : it.x < width - 0.5))) {
+                    if (!(key in rows)) rows[key] = -1;
+                    return;
+                }
+                var x1 = b.x1, x2 = b.x2;
+                if (inside) {
+                    var w = b.x2 - b.x1;
+                    var toLeft = it.x + dx + w > width && it.x - dx - w >= -(it.x + dx + w - width);
+                    if (toLeft) left[key] = true;
+                    x1 = toLeft ? it.x - dx - w : it.x + dx;
+                    x2 = x1 + w;
+                }
+                placed[inside ? 1 : 0].push({key: key, x1: x1, x2: x2});
+            });
+            placed.forEach(function(labels) {
+                var ends = [];
+                labels.sort(function(a, b) { return a.x1 - b.x1; }).forEach(function(l) {
+                    var r = 0;
+                    while (r < ends.length && l.x1 < ends[r] + self._REF_GAP) r++;
+                    ends[r] = l.x2;
+                    rows[l.key] = Math.max(rows[l.key] === undefined ? -1 : rows[l.key], r);
+                });
             });
         });
-        if (JSON.stringify(rows) === JSON.stringify(current || {})) return;
-        view.signal(self._REF_ROWS, rows);
+        var same = JSON.stringify(rows) === JSON.stringify(current || {});
+        var sameLeft = currentLeft === null || JSON.stringify(left) === JSON.stringify(currentLeft || {});
+        if (same && sameLeft) return;
+        if (!same) view.signal(self._REF_ROWS, rows);
+        if (!sameLeft) view.signal(self._REF_LEFT, left);
         view.resize().runAsync().catch(function(err) { self._console.error.call(console, '[' + id + ']', err); });
     },
 
@@ -8258,6 +8755,9 @@ window.AoV = window.AoV || {
     //   `142 (138–148)`, all three rounded at the second significant digit of
     //   the interval's width;
     // - a line or a single point as its value, to four significant digits;
+    // - a binned histogram bar (`histogram()`, unfaceted, wrapped or faceted)
+    //   as its bin range and count across the bin's x-span, listing each
+    //   category in a coloured stack and bolding a directly hovered bar first;
     // - a cloud of points at one x (single runs) is left out except for
     //   the point under the pointer, shown first in its panel.
     // A layer drawn with `visual(...; inspectable=false)` (marks styled
@@ -8285,8 +8785,8 @@ window.AoV = window.AoV || {
     _READOUT_MARKS: {line: 1, area: 1, trail: 1, point: 1, circle: 1, square: 1, tick: 1, bar: 1, rule: 1},
     // The units a readout reads, by the scenegraph name of their marks:
     // mark type, x field (a ribbon interval drawing's own x, not its dodged
-    // one), y and y2 fields, colour field and y title. Null when the figure
-    // gets no readout.
+    // one), y and y2 fields, colour field, y title, and any x-bin specification
+    // for histograms. Null when the figure gets no readout.
     _readoutPlan: function(spec, namePrefix) {
         var aov = (spec && spec._aov) || {};
         if (!spec || aov.readout === false || spec.hconcat || spec.repeat) return null;
@@ -8296,42 +8796,113 @@ window.AoV = window.AoV || {
         var faceted = !!(spec.facet || spec.spec || top.column || top.row || top.facet);
         var layered = Array.isArray(inner.layer), units = layered ? inner.layer : [inner];
         var prefix = (namePrefix || '') + (faceted ? 'child_' : ''), dodge = aov.dodgeX;
-        var plan = {units: {}, order: [], x: null, xType: null, xTitle: null, faceted: faceted, series: null,
-            panel: this._panelLabelsOf(spec)};
-        var paths = false, config = spec.config || {};
+        var indepX = !!((spec.resolve && spec.resolve.scale && spec.resolve.scale.x === 'independent') ||
+            (inner.resolve && inner.resolve.scale && inner.resolve.scale.x === 'independent'));
+        var plan = {units: {}, order: [], x: null, xFields: [], xType: null, xTitle: null, xTitled: false,
+            faceted: faceted, series: null, panel: this._panelLabelsOf(spec)};
+        var paths = false, config = spec.config || {}, passiveTitles = {};
         units.forEach(function(u, i) {
             if (!u || u.layer) return;
             var enc = layered ? Object.assign({}, top, u.encoding || {}) : (u.encoding || {});
             var markDef = typeof u.mark === 'string' ? {type: u.mark} : (u.mark || {});
             var mark = markDef.type;
             var x = enc.x, y = enc.y;
-            if (!this._READOUT_MARKS[mark] || !x || !x.field || !y || !y.field) return;
-            if (this._isPassiveStyle(markDef.style)) return;
+            var yCount = !!(y && !y.field && y.aggregate === 'count');
+            if (!this._READOUT_MARKS[mark] || !x || !x.field || !y || !(y.field || yCount) || y.bin) return;
             if (x.type !== 'quantitative' && x.type !== 'temporal') return;
             // Bars on a continuous x are placed by edges AoV computes
             // (`_bar_edges!`, src/layer_to_vl.jl): their x is their own column.
+            // Binned histograms keep their bin edges so they match continuous x
+            // layers across the bin interval rather than only at one x value.
             var edges = u._aov_edges && u._aov_edges.channel === 'x' && x.field === u._aov_edges.lo ? u._aov_edges : null;
-            var xf = edges ? edges.field : dodge && x.field === dodge.as ? dodge.field : this._fieldName(x.field);
-            if (plan.x === null) { plan.x = xf; plan.xType = x.type; plan.xTitle = x.title || xf; }
-            if (xf !== plan.x) return;
+            var bin = edges ? null : this._readoutBin(u, inner, spec, x, enc.x2);
+            var xf = edges ? edges.field : bin ? bin.source :
+                dodge && x.field === dodge.as ? dodge.field : this._fieldName(x.field);
+            var xt = this._readoutTitleText(x.axis && x.axis.title) || this._readoutTitleText(x.title);
+            if (this._isPassiveStyle(markDef.style)) {
+                if (xt && !passiveTitles[xf]) passiveTitles[xf] = xt;
+                return;
+            }
+            if (plan.x === null) {
+                plan.x = xf; plan.xType = x.type; plan.xTitle = xt || xf; plan.xTitled = !!xt;
+            } else {
+                if (x.type !== plan.xType) return;
+                if (indepX && xf !== plan.x) return;
+                if (xt && !plan.xTitled) { plan.xTitle = xt; plan.xTitled = true; }
+            }
+            if (plan.xFields.indexOf(xf) < 0) plan.xFields.push(xf);
             if (this._READOUT_PATHS[mark]) paths = true;
             var color = enc.color && this._fieldName(enc.color.field);
             if (color && plan.series === null) plan.series = color;
-            var tip = [].concat(enc.tooltip || []).filter(function(t) { return t && t.field === y.field; })[0];
+            var tip = [].concat(enc.tooltip || []).filter(function(t) {
+                return t && (y.field ? t.field === y.field : (yCount && t.aggregate === 'count' && !t.field));
+            })[0];
             var tipTitle = tip ? this._readoutTitleText(tip.title) : null;
+            var yf = yCount ? '__count' : (y.aggregate ? y.aggregate + '_' + this._fieldName(y.field) : this._fieldName(y.field));
             // A unit with a point overlay (or an area with a line overlay)
             // is drawn as a layer of its own, the mark itself first.
             var base = prefix + (layered ? 'layer_' + i + '_' : '');
             var name = base + (this._readoutOverlaid(markDef, enc, config) ? 'layer_0_marks' : 'marks');
-            plan.units[name] = {mark: mark, x: xf, edges: edges, y: this._fieldName(y.field), y2: enc.y2 && this._fieldName(enc.y2.field), color: color,
-                title: this._readoutTitleText(y.axis && y.axis.title) || this._readoutTitleText(y.title) || tipTitle || this._fieldName(y.field),
+            plan.units[name] = {mark: mark, x: xf, edges: edges, bin: bin, y: yf, y2: enc.y2 && this._fieldName(enc.y2.field), color: color,
+                title: this._readoutTitleText(y.axis && y.axis.title) || this._readoutTitleText(y.title) || tipTitle ||
+                    (yCount ? 'Count of Records' : this._fieldName(y.field)),
                 tip: tipTitle, label: typeof u._aov_label === 'string' ? u._aov_label : this._readoutDatumName(color ? {} : enc),
                 index: plan.order.length};
             plan.order.push(name);
         }, this);
+        if (!plan.xTitled && plan.x !== null) {
+            for (var pi = 0; pi < plan.xFields.length; pi++) {
+                var pt = passiveTitles[plan.xFields[pi]];
+                if (pt) { plan.xTitle = pt; plan.xTitled = true; break; }
+            }
+        }
         if (!plan.order.length || !(paths || dodge || aov.readout === true)) return null;
         plan.paths = paths;
         return plan;
+    },
+    // Describe a binned x encoding so `_readoutItems` can recover `[lo, hi]`
+    // from either Vega-Lite's generated `bin_*` fields (unfaceted/wrapped
+    // histograms) or explicit `x`/`x2` edge fields (faceted `col=`/`row=`
+    // histograms, mapping `__bin_lo__` back to the `bin` transform's source).
+    _readoutBin: function(u, inner, spec, x, x2) {
+        if (!x || !x.bin || x.bin === false) return null;
+        if (x.bin === 'binned') {
+            if (!x2 || !x2.field) return null;
+            var lo = this._fieldName(x.field), hi = this._fieldName(x2.field), src = lo;
+            var ts = [].concat(u.transform || [], inner !== u ? (inner.transform || []) : [],
+                spec !== inner && spec !== u ? (spec.transform || []) : []);
+            for (var i = 0; i < ts.length; i++) {
+                var t = ts[i];
+                if (!t || !t.bin || !t.field) continue;
+                var as = Array.isArray(t.as) ? t.as[0] : t.as;
+                if (as === x.field || this._fieldName(as) === lo) { src = this._fieldName(t.field); break; }
+            }
+            return {mode: 'edges', lo: lo, hi: hi, source: src};
+        }
+        var f = this._fieldName(x.field);
+        return {mode: 'vl', field: f, source: f};
+    },
+    // Recover `[lo, hi]` for a binned histogram item's datum.
+    _readoutBinBounds: function(d, bin) {
+        if (!d || !bin) return null;
+        var lo, hi;
+        if (bin.mode === 'edges') {
+            lo = d[bin.lo]; hi = d[bin.hi];
+        } else {
+            var keys = Object.keys(d), found = null, suffix = '_' + bin.field, safe = '_' + bin.field.replace(/\W+/g, '_');
+            for (var i = 0; i < keys.length; i++) {
+                var k = keys[i];
+                if (k.indexOf('bin_') !== 0 || !Object.prototype.hasOwnProperty.call(d, k + '_end')) continue;
+                if (found === null) found = k;
+                if (k.slice(-suffix.length) === suffix || k.slice(-safe.length) === safe) { found = k; break; }
+            }
+            if (!found) return null;
+            lo = d[found]; hi = d[found + '_end'];
+        }
+        if (lo instanceof Date) lo = +lo;
+        if (hi instanceof Date) hi = +hi;
+        if (typeof lo !== 'number' || !isFinite(lo) || typeof hi !== 'number' || !isFinite(hi)) return null;
+        return lo <= hi ? [lo, hi] : [hi, lo];
     },
     // Vega-Lite draws a line, rule, trail or area with a point overlay
     // (`mark.point`, else `config.<mark>.point` or a `shape` encoding), and an
@@ -8385,14 +8956,16 @@ window.AoV = window.AoV || {
     _readoutStackPlan: function(spec, aov) {
         var ownX = !!(spec.resolve && spec.resolve.scale && spec.resolve.scale.x === 'independent');
         var self = this, panels = aov.panels || [], paths = false, wrapped = !!spec.concat || ownX;
-        var plan = {units: {}, order: [], x: null, xType: null, xTitle: null, faceted: false, stacked: !wrapped,
-            wrapped: wrapped, series: null, panelTitles: {}};
+        var plan = {units: {}, order: [], x: null, xFields: [], xType: null, xTitle: null, xTitled: false,
+            faceted: false, stacked: !wrapped, wrapped: wrapped, series: null, panelTitles: {}};
         (spec.concat || spec.vconcat).forEach(function(child, k) {
             if ((panels[k] || {}).readout === false) return;
             var sub = self._readoutPlan(Object.assign({}, child, {_aov: {readout: true}},
                 spec.config ? {config: spec.config} : {}), 'concat_' + k + '_');
             if (!sub) return;
-            if (plan.x === null) { plan.x = sub.x; plan.xType = sub.xType; plan.xTitle = sub.xTitle; }
+            if (plan.x === null) { plan.x = sub.x; plan.xType = sub.xType; plan.xTitle = sub.xTitle; plan.xTitled = sub.xTitled; }
+            else if (!plan.xTitled && sub.xTitled) { plan.xTitle = sub.xTitle; plan.xTitled = true; }
+            (sub.xFields || [sub.x]).forEach(function(f) { if (f && plan.xFields.indexOf(f) < 0) plan.xFields.push(f); });
             paths = paths || sub.paths;
             // The panel's y title as Vega-Lite writes a layered axis's: its
             // layers' distinct titles, joined by a comma.
@@ -8429,7 +9002,8 @@ window.AoV = window.AoV || {
     },
     _readoutOwnsLink: function(id) {
         var st = this._readouts[id], link = this._link(id);
-        return !!(st && st.plan && link && link.key === st.plan.x);
+        if (!st || !st.plan || !link) return false;
+        return link.key === st.plan.x || (!!st.plan.xFields && st.plan.xFields.indexOf(link.key) >= 0);
     },
     // Called on every embed: the plan for the spec just drawn, and (once per
     // element) the pointer listeners.
@@ -8481,9 +9055,10 @@ window.AoV = window.AoV || {
     },
     // Every drawn item of the plan's units in a scope, with its x in view
     // coordinates and its row's x value (a number: Vega holds dates as
-    // epoch milliseconds).
+    // epoch milliseconds). Binned histogram bars also carry `[lo, hi]` and
+    // their horizontal pixel span `[x1, x2]`.
     _readoutItems: function(plan, scope) {
-        var out = [];
+        var self = this, out = [];
         (function walk(group, dx) {
             (group.items || []).forEach(function(m) {
                 if (m.marktype === 'group') {
@@ -8493,12 +9068,23 @@ window.AoV = window.AoV || {
                 var u = m.role === 'mark' && plan.units[m.name];
                 if (!u) return;
                 (m.items || []).forEach(function(it) {
-                    var d = it.datum, v = d && d[u.x];
+                    var d = it.datum;
+                    if (typeof it.x !== 'number') return;
+                    if (u.bin) {
+                        var bounds = self._readoutBinBounds(d, u.bin);
+                        if (!bounds) return;
+                        var ex = typeof it.x2 === 'number' ? it.x2 : it.x + (typeof it.width === 'number' ? it.width : 0);
+                        var x1 = Math.min(it.x, ex), x2 = Math.max(it.x, ex);
+                        out.push({unit: u, item: it, datum: d, x: dx + (x1 + x2) / 2, x1: dx + x1, x2: dx + x2,
+                            value: (bounds[0] + bounds[1]) / 2, lo: bounds[0], hi: bounds[1], binned: true});
+                        return;
+                    }
+                    var v = d && d[u.x];
                     if (v instanceof Date) v = +v;
                     // An edged bar's time column may be the text written; its
                     // edges are epoch milliseconds either way.
                     if (u.edges && d && typeof v !== 'number') v = (+d[u.edges.lo] + +d[u.edges.hi]) / 2;
-                    if (typeof v !== 'number' || !isFinite(v) || typeof it.x !== 'number') return;
+                    if (typeof v !== 'number' || !isFinite(v)) return;
                     // An edged bar stands at its middle, not its left edge.
                     var ix = it.x + (u.edges && typeof it.width === 'number' ? it.width / 2 : 0);
                     out.push({unit: u, item: it, datum: d, x: dx + ix, value: v});
@@ -8506,6 +9092,19 @@ window.AoV = window.AoV || {
             });
         })(scope.group, scope.x);
         return out;
+    },
+    // Binned histogram bars whose half-open interval `[lo, hi)` (closed at
+    // each unit's top edge) contains data value `v`.
+    _readoutBinsAt: function(bins, v) {
+        if (!bins.length) return [];
+        var maxHi = {};
+        bins.forEach(function(b) {
+            var k = b.unit.index;
+            if (maxHi[k] === undefined || b.hi > maxHi[k]) maxHi[k] = b.hi;
+        });
+        return bins.filter(function(b) {
+            return (v >= b.lo && v < b.hi) || (v === b.hi && b.hi === maxHi[b.unit.index]);
+        });
     },
     _readoutPointer: function(id, ev) {
         var st = this._readouts[id], view = this.views[id];
@@ -8523,21 +9122,76 @@ window.AoV = window.AoV || {
             items = scope ? this._readoutItems(st.plan, scope) : [];
         }
         if (!items.length) { this._readoutHide(id, true); return; }
+        var pts = [], bins = [];
+        for (var k = 0; k < items.length; k++) (items[k].binned ? bins : pts).push(items[k]);
         // Vega has already picked the mark on this pointermove. Match the
         // exact item in this panel's inspectable layers, even if a nearby
         // line sample is closer in x. These records live for one move only.
         var hit = ev.item && ev.item.isVoronoi ? this._overlayPoint(ev) : ev.item;
-        var best = items[0];
-        for (var i = 0; i < items.length; i++) {
-            var c = items[i];
+        var nearest = function(arr) {
+            var b = arr[0];
+            for (var i = 1; i < arr.length; i++) if (Math.abs(arr[i].x - px) < Math.abs(b.x - px)) b = arr[i];
+            return b;
+        };
+        // 1. Direct hit on a scatter observation: pin its exact x (0.2.162).
+        for (var i = 0; i < pts.length; i++) {
+            var c = pts[i];
             if (c.item === hit && hit.mark.marktype === 'symbol' && !c.unit.y2) {
                 c.hovered = true;
-                best = c;
-                break;
+                var atPt = pts.filter(function(p) { return p.value === c.value; }).concat(this._readoutBinsAt(bins, c.value));
+                this._readoutShow(id, view, f, scope, atPt, items, true);
+                return;
             }
-            if (Math.abs(c.x - px) < Math.abs(best.x - px)) best = c;
         }
-        this._readoutShow(id, view, f, scope, items.filter(function(c) { return c.value === best.value; }), items, true);
+        // 2. Direct hit on a histogram bar: keep that bin even near a bin edge,
+        // and pair it with the nearest continuous point inside the bin when one exists.
+        var hitBar = null;
+        for (var bi = 0; bi < bins.length; bi++) {
+            if (bins[bi].item === hit) { hitBar = bins[bi]; break; }
+        }
+        if (hitBar) {
+            hitBar.hovered = true;
+            var maxHi = hitBar.hi;
+            bins.forEach(function(b) { if (b.unit === hitBar.unit && b.hi > maxHi) maxHi = b.hi; });
+            var inBin = pts.filter(function(p) {
+                return (p.value >= hitBar.lo && p.value < hitBar.hi) || (p.value === hitBar.hi && hitBar.hi === maxHi);
+            });
+            if (!inBin.length) inBin = pts.filter(function(p) { return p.value >= hitBar.lo && p.value <= hitBar.hi; });
+            var sameBins = bins.filter(function(b) { return b.unit === hitBar.unit && b.lo === hitBar.lo && b.hi === hitBar.hi; });
+            var otherBins = bins.filter(function(b) { return b.unit !== hitBar.unit; });
+            var atBar;
+            if (inBin.length) {
+                var bp = nearest(inBin);
+                atBar = pts.filter(function(p) { return p.value === bp.value; })
+                    .concat(sameBins, this._readoutBinsAt(otherBins, bp.value));
+            } else {
+                atBar = sameBins.concat(this._readoutBinsAt(otherBins, hitBar.value));
+            }
+            this._readoutShow(id, view, f, scope, atBar, items, true);
+            return;
+        }
+        // 3. Pointer away from marks (or on a line/area): match the nearest
+        // continuous x plus any containing histogram bin; when the pointer sits
+        // over a bin column with no continuous point inside it (a sparse line,
+        // bars past the curve, or a histogram with `readout=true`), show the bin.
+        var pxBins = bins.filter(function(b) { return px >= b.x1 - 1 && px <= b.x2 + 1; });
+        var pxBin = pxBins.length ? nearest(pxBins) : null;
+        if (pts.length) {
+            var bestPt = nearest(pts);
+            if (pxBin && !(bestPt.value >= pxBin.lo && bestPt.value <= pxBin.hi)) {
+                var samePx = bins.filter(function(b) { return b.unit === pxBin.unit && b.lo === pxBin.lo && b.hi === pxBin.hi; });
+                var otherPx = bins.filter(function(b) { return b.unit !== pxBin.unit; });
+                this._readoutShow(id, view, f, scope, samePx.concat(this._readoutBinsAt(otherPx, pxBin.value)), items, true);
+                return;
+            }
+            var at = pts.filter(function(p) { return p.value === bestPt.value; }).concat(this._readoutBinsAt(bins, bestPt.value));
+            this._readoutShow(id, view, f, scope, at, items, true);
+            return;
+        }
+        var bestBin = pxBin || nearest(bins);
+        var sameOnly = bins.filter(function(b) { return b.unit === bestBin.unit && b.lo === bestBin.lo && b.hi === bestBin.hi; });
+        var otherOnly = bins.filter(function(b) { return b.unit !== bestBin.unit; });
+        this._readoutShow(id, view, f, scope, sameOnly.concat(this._readoutBinsAt(otherOnly, bestBin.value)), items, true);
     },
     // Show the x a link-group member announced: the first panel that has it.
     _readoutAtKey: function(id, key) {
@@ -8548,15 +9202,20 @@ window.AoV = window.AoV || {
             var f = self._readoutFrame(view);
             if (!f) return;
             var scopes = self._readoutScopes(view, st.plan);
+            var matchKey = function(all) {
+                var pts = all.filter(function(c) { return !c.binned && self._linkKeyText(link, c.value) === key; });
+                if (pts.length) return pts.concat(self._readoutBinsAt(all.filter(function(c) { return c.binned; }), pts[0].value));
+                return all.filter(function(c) { return self._linkKeyText(link, c.value) === key; });
+            };
             if (st.plan.stacked) {
                 var every = self._readoutAllItems(st.plan, scopes), span = self._readoutSpan(scopes);
-                var hit = every.filter(function(c) { return self._linkKeyText(link, c.value) === key; });
+                var hit = matchKey(every);
                 if (hit.length && span) self._readoutShow(id, view, f, span, hit, every, false); else self._readoutHide(id, false);
                 return;
             }
             for (var i = 0; i < scopes.length; i++) {
                 var all = self._readoutItems(st.plan, scopes[i]);
-                var at = all.filter(function(c) { return self._linkKeyText(link, c.value) === key; });
+                var at = matchKey(all);
                 if (at.length) { self._readoutShow(id, view, f, scopes[i], at, all, false); return; }
             }
             self._readoutHide(id, false);
@@ -8585,38 +9244,44 @@ window.AoV = window.AoV || {
             name = String(name);
             var key = stacked ? u.panel + '\u0000' + name : name;
             var g = groups[key];
-            if (!g) { g = groups[key] = {name: name, panel: stacked ? u.panel : null, units: {}}; glist.push(g); }
+            if (!g) { g = groups[key] = {name: name, panel: stacked ? u.panel : null, colored: false, units: {}}; glist.push(g); }
+            if (u.color) g.colored = true;
             (g.units[u.index] = g.units[u.index] || []).push(c);
         });
         glist.forEach(function(g) {
             var rows = [], byField = {}, intervals = [];
-            var row = function(first) {
-                var r = {name: g.name, panel: g.panel, first: first, colour: null, indices: [], units: {}, tip: null};
+            var row = function(first, binned) {
+                var r = {name: g.name, panel: g.panel, first: first, colour: null, indices: [], units: {}, tip: null,
+                    binned: !!binned, bin: null};
                 rows.push(r);
                 return r;
             };
             Object.keys(g.units).map(Number).sort(function(a, b) { return a - b; }).forEach(function(k) {
-                var u = g.units[k][0].unit;
+                var cs = g.units[k], u = cs[0].unit, b = !!u.bin;
                 if (u.y2) { intervals.push(k); return; }
-                var r = byField[u.y] || (byField[u.y] = row(k));
+                var fk = (b ? 'bin\u0000' : '') + u.y;
+                var r = byField[fk] || (byField[fk] = row(k, b));
                 r.indices.push(k);
-                r.units[k] = g.units[k];
+                r.units[k] = cs;
+                if (b && !r.bin) r.bin = [cs[0].lo, cs[0].hi];
                 if (r.tip === null) r.tip = u.tip;
             });
-            if (!rows.length) row(intervals[0]);
+            if (!rows.length) row(intervals[0], false);
+            var nonBinned = rows.filter(function(r) { return !r.binned; });
+            var targets = nonBinned.length ? nonBinned : rows;
             intervals.forEach(function(k) {
                 var next = null, prev = null;
-                rows.forEach(function(r) {
+                targets.forEach(function(r) {
                     r.indices.forEach(function(i) {
                         if (i > k && (next === null || i < next.i)) next = {i: i, r: r};
                         if (i < k && (prev === null || i > prev.i)) prev = {i: i, r: r};
                     });
                 });
-                var r = next ? next.r : prev ? prev.r : rows[0];
+                var r = next ? next.r : prev ? prev.r : targets[0];
                 r.units[k] = g.units[k];
                 r.first = Math.min(r.first, k);
             });
-            if (rows.length > 1) {
+            if (rows.length > 1 && !g.colored) {
                 var tips = rows.map(function(r) { return r.tip; });
                 var distinct = tips.every(function(t, i) { return t && t !== g.name && tips.indexOf(t) === i; });
                 if (distinct) rows.forEach(function(r) { r.name = r.tip; });
@@ -8634,8 +9299,11 @@ window.AoV = window.AoV || {
                         (it.fill && !/^(#fff(fff)?|white)$/i.test(it.fill) ? it.fill : it.stroke);
                     if (rank === undefined) rank = 2;
                     if (col && (s.rank === undefined || rank < s.rank)) { s.colour = col; s.rank = rank; }
-                    if (c.hovered) point = {row: s, value: +c.datum[c.unit.y], colour: col, tooltip: it.tooltip,
-                        name: c.unit.color ? String(c.datum[c.unit.color]) : s.name, single: s.units[k].length === 1};
+                    if (c.hovered) {
+                        if (c.binned) s.hovered = true;
+                        else point = {row: s, value: +c.datum[c.unit.y], colour: col, tooltip: it.tooltip,
+                            name: c.unit.color ? String(c.datum[c.unit.color]) : s.name, single: s.units[k].length === 1};
+                    }
                 });
             });
         });
@@ -8687,8 +9355,9 @@ window.AoV = window.AoV || {
     // A value and its interval at the precision the interval supports: the
     // second significant digit of its width, at any magnitude (a width of
     // 586,019 rounds to ten thousands, `2,240,000 (1,960,000–2,550,000)`),
-    // halves away from zero; a lone value to four significant digits. Both
-    // grouped, in the plot's locale (`locale_config`). The place is 10^e, e
+    // halves away from zero; where the width is zero or only rounding error,
+    // each at three significant digits (`_shortText`). All grouped, in the
+    // plot's locale (`locale_config`). The place is 10^e, e
     // the width's decade less one; `+ 1e-12` keeps an exact power of ten in
     // its own decade. From 10,000 on, counted once rounded, an interval's
     // numbers are written in the unit of the largest, in the words of
@@ -8699,7 +9368,8 @@ window.AoV = window.AoV || {
     // writes it, from 10,000 on at two significant digits in its unit
     // (`1,4 Mio.`); a plain line's whole number exactly (`2.243.517`), any
     // other value at four significant digits, from 10,000 on in its unit
-    // (`2,238 Mio.`). Below 10,000 both keep four significant digits.
+    // (`2,238 Mio.`). Below 10,000 an estimate is written at three
+    // significant digits that never cut a whole unit, a plain value at four.
     // LOCKSTEP: `_estimate_expr` and the calculates before it in
     // src/analysis_to_vl.jl (the tooltip row; the same arithmetic, so both
     // show the same text).
@@ -8707,11 +9377,19 @@ window.AoV = window.AoV || {
         var loc = view.locale ? view.locale() : null;
         var fmt = function(spec) { return loc && loc.format ? loc.format(spec) : function(v) { return String(v); }; };
         if (s.lo === null) return this._loneText(fmt, s.median, !!s.banded, words);
-        var w = s.hi - s.lo, e = w > 0 && isFinite(w) ? Math.max(-10, Math.floor(Math.log(w) / Math.LN10 + 1e-12) - 1) : -2;
+        var vals = s.median === null ? [s.lo, s.hi] : [s.median, s.lo, s.hi];
+        var w = s.hi - s.lo, max = Math.max.apply(null, vals.map(Math.abs));
+        var sets = isFinite(w) && w > 1e-12 * Math.max(Math.abs(s.lo), Math.abs(s.hi));
+        var e = sets ? Math.max(-10, Math.floor(Math.log(w) / Math.LN10 + 1e-12) - 1) :
+            max > 0 && isFinite(max) ? Math.floor(Math.log(max) / Math.LN10 + 1e-12) - 2 : -2;
         var sep = s.lo < 0 || s.hi < 0 ? ' – ' : '–';
-        var unit = this._compactUnit(s.median === null ? [s.lo, s.hi] : [s.median, s.lo, s.hi], e, words);
+        var unit = this._compactUnit(vals, e, words), self = this;
         var f, a = '', b = '';
-        if (unit) {
+        if (!sets) {
+            var scale = Math.pow(10, unit ? unit.power : 0);
+            if (unit) { a = unit.before; b = unit.after; }
+            f = function(v) { return self._shortText(fmt, v / scale); };
+        } else if (unit) {
             var inUnit = fmt(',.' + Math.max(0, unit.power - e) + 'f');
             a = unit.before; b = unit.after;
             f = function(v) {
@@ -8734,10 +9412,22 @@ window.AoV = window.AoV || {
         var d = Math.floor(Math.log(a) / Math.LN10 + 1e-12);
         var e = estimate ? this._lonePlace(a, d) : d - 3;
         var unit = this._compactUnit([v], e, words);
-        if (!unit) return fmt(',.4~r')(v);
+        if (!unit) return estimate ? this._shortText(fmt, v) : fmt(',.4~r')(v);
         var n = e > 0 ? Math.round(a / Math.pow(10, e)) : Math.round(a * Math.pow(10, -e));
         var digits = Math.max(0, unit.power - e);
         return unit.before + fmt(',.' + digits + (estimate ? 'f' : '~f'))((v < 0 ? -1 : 1) * n * Math.pow(10, e - unit.power)) + unit.after;
+    },
+    // A number at three significant digits that never cut a whole unit, as
+    // HTMXObjects writes one whose precision nothing states (`12.3`, `1,235`).
+    // `r` rounds the binary value: the factor makes a decimal half such as
+    // 12.35 (12.3499…) round up. A number the rounding changed keeps its
+    // zeros, 1.0004 is `1.00`; one that three digits state exactly, as it
+    // reads at twelve, stays short: `7`, `12.5`. LOCKSTEP: `_short_expr` in
+    // src/analysis_to_vl.jl.
+    _shortText: function(fmt, v) {
+        var a = Math.abs(v), w = v * 1.000000000000001;
+        if (a >= 100 && a < 1e15) return fmt(',.0f')(v);
+        return fmt(fmt('.12~r')(w) === fmt('.3~r')(w) ? ',.3~r' : ',.3r')(w);
     },
     // The place an estimate without bounds is rounded at, as HTMXObjects'
     // compact rounding writes it: one below its decade `d`, no finer than
@@ -8776,6 +9466,21 @@ window.AoV = window.AoV || {
         if (loc.compact) return loc.compact;
         return loc.number ? null : this._COMPACT_EN;
     },
+    _readoutTimeText: function(loc, v, dateOnly) {
+        var d = new Date(v);
+        if (dateOnly) return loc ? loc.utcFormat('%Y-%m-%d')(d) : d.toISOString().slice(0, 10);
+        var spec = d.getSeconds() ? '%Y-%m-%d %H:%M:%S' : '%Y-%m-%d %H:%M';
+        return loc ? loc.timeFormat(spec)(d) : d.toString();
+    },
+    _readoutBinRange: function(view, plan, lo, hi, dateOnly) {
+        var loc = view.locale ? view.locale() : null;
+        if (loc && !loc.format) loc = null;
+        if (plan.xType === 'temporal') {
+            return this._readoutTimeText(loc, lo, dateOnly) + (dateOnly ? '–' : ' – ') + this._readoutTimeText(loc, hi, dateOnly);
+        }
+        var fmt = loc ? loc.format('') : String;
+        return fmt(lo) + (lo < 0 || hi < 0 ? ' – ' : '–') + fmt(hi);
+    },
     // The shown x: a date as `2026-03-15` when every x of the panel is a
     // date (Vega reads a Julia Date as UTC midnight), else a time as
     // `2026-03-15 17:00` in the local time Vega read it in; a number with
@@ -8783,12 +9488,7 @@ window.AoV = window.AoV || {
     _readoutHeading: function(view, plan, v, dateOnly, datum) {
         var loc = view.locale ? view.locale() : null;
         if (loc && !loc.format) loc = null;
-        if (plan.xType === 'temporal') {
-            var d = new Date(v);
-            if (dateOnly) return loc ? loc.utcFormat('%Y-%m-%d')(d) : d.toISOString().slice(0, 10);
-            var spec = d.getSeconds() ? '%Y-%m-%d %H:%M:%S' : '%Y-%m-%d %H:%M';
-            return loc ? loc.timeFormat(spec)(d) : d.toString();
-        }
+        if (plan.xType === 'temporal') return this._readoutTimeText(loc, v, dateOnly);
         return this._panelTitle(plan.panel && plan.panel.x, datum, plan.xTitle) + ': ' + (loc ? loc.format('.4~r')(v) : String(v));
     },
     _readoutShow: function(id, view, f, scope, at, all, fromPointer) {
@@ -8807,9 +9507,12 @@ window.AoV = window.AoV || {
             el.appendChild(st.rule);
             el.appendChild(st.box);
         }
-        // The rule at the shown x: the drawn x of a series' mark (a ribbon's
-        // interval drawing dodges its series around it, so their middle).
-        var xs = at.map(function(c) { return c.x; });
+        // The rule at the shown x: the drawn x of a continuous series' mark
+        // (a ribbon's interval drawing dodges its series around it, so their
+        // middle), or the bin midpoint when only histogram bars sit here.
+        var ptsAt = at.filter(function(c) { return !c.binned; });
+        var anchor = ptsAt.length ? ptsAt : at;
+        var xs = anchor.map(function(c) { return c.x; });
         var x = (Math.min.apply(null, xs) + Math.max.apply(null, xs)) / 2;
         var left = f.left - er.left + x, top = f.top - er.top + scope.y;
         var rs = st.rule.style;
@@ -8820,13 +9523,20 @@ window.AoV = window.AoV || {
         var head = document.createElement('div');
         head.style.fontWeight = '600';
         var link = self._link(id), DAY = 86400000;
-        var dateOnly = link && link.key === st.plan.x && link.temporal ? link.temporal === 'date' :
-            all.every(function(c) { return c.value % DAY === 0; });
+        var dateOnly = link && self._readoutOwnsLink(id) && link.temporal ? link.temporal === 'date' :
+            all.every(function(c) { return c.binned ? c.lo % DAY === 0 && c.hi % DAY === 0 : c.value % DAY === 0; });
         // A readout that follows the hovered panel heads it with that panel's
         // own x title (its x may be its own: `vconcat(…; linkxaxes=:none)`).
-        var u0 = at[0].unit, hplan = st.plan.wrapped && u0 && u0.xTitle !== undefined ?
+        var u0 = anchor[0].unit, hplan = st.plan.wrapped && u0 && u0.xTitle !== undefined ?
             Object.assign({}, st.plan, {xTitle: u0.xTitle, xType: u0.xType}) : st.plan;
-        head.textContent = self._readoutHeading(view, hplan, at[0].value, dateOnly, at[0].datum);
+        var headBin = !ptsAt.length ? [anchor[0].lo, anchor[0].hi] : null;
+        if (headBin) {
+            var range = self._readoutBinRange(view, hplan, headBin[0], headBin[1], dateOnly);
+            head.textContent = hplan.xType === 'temporal' ? range :
+                self._panelTitle(hplan.panel && hplan.panel.x, anchor[0].datum, hplan.xTitle) + ': ' + range;
+        } else {
+            head.textContent = self._readoutHeading(view, hplan, anchor[0].value, dateOnly, anchor[0].datum);
+        }
         box.appendChild(head);
         // A stack's panels, top to bottom: a panel's rows sit indented under
         // its y title, unless that title already names every row (one
@@ -8857,7 +9567,9 @@ window.AoV = window.AoV || {
                 sw.style.cssText = 'display:inline-block;width:0.6em;height:0.6em;border-radius:50%;margin-right:0.4em;' +
                     'vertical-align:baseline;background:' + (s.colour || look.key);
                 row.appendChild(sw);
-                row.appendChild(document.createTextNode(s.name + ': ' + self._readoutText(view, s, words)));
+                var showBin = s.bin && (!headBin || s.bin[0] !== headBin[0] || s.bin[1] !== headBin[1]);
+                var label = s.name + (showBin ? ' (' + self._readoutBinRange(view, hplan, s.bin[0], s.bin[1], dateOnly) + ')' : '');
+                row.appendChild(document.createTextNode(label + ': ' + self._readoutText(view, s, words)));
                 box.appendChild(row);
             });
         });
@@ -8872,7 +9584,7 @@ window.AoV = window.AoV || {
         var tip = document.getElementById('vg-tooltip-element');
         if (fromPointer && tip) { tip.style.visibility = 'hidden'; st.tip = true; }
         if (fromPointer && self._readoutOwnsLink(id)) {
-            var key = self._linkKeyText(self._link(id), at[0].value);
+            var key = self._linkKeyText(self._link(id), anchor[0].value);
             if (key !== st.key) { st.key = key; self._announceKey(id, key); }
         }
     },
@@ -10174,7 +10886,10 @@ window.AoV = window.AoV || {
     // `legend: null` stays.
     _swatchColor: function(swatch, color) {
         if (!swatch || !color || color.legend === null) return color;
-        return Object.assign({}, color, {legend: Object.assign({}, swatch, color.legend || {})});
+        var own = color.legend || {}, legend = Object.assign({}, swatch, own);
+        // The swatch's row height suits its own symbol and would cut a taller one.
+        if ((own.symbolType || own.symbolSize) && !own.clipHeight) delete legend.clipHeight;
+        return Object.assign({}, color, {legend: legend});
     },
 
     // Explicit domains and category orders belong to the authored field.
@@ -10234,43 +10949,92 @@ window.AoV = window.AoV || {
         return node;
     },
 
-    // Vega-Lite asks for one axis tick per 40 px (ceil(size / 40)), so a plot
-    // 1,400 px wide gets 35 ticks and grid lines. Ask for 7 on x and 5 on y
-    // (Vega rounds to a nice step: 0–100 gets 6),
-    // from the panel size this embed draws at, unless the spec sets a tick
-    // count (`config.axis`, `config.axisX`/`axisY`). A binned axis keeps
-    // Vega-Lite's ticks at its bin edges, and an axis that lists its tick
-    // values keeps each of them (`_listedTicks`). The lowering caps an
-    // authored size the same way (`_apply_tick_cap!`, src/to_vegalite.jl).
-    _TICK_CAP: {x: 7, y: 5},
+    // Before the compile: each listing axis states its tick count
+    // (`_listedTicks`), and the tick count the lowering wrote for an
+    // authored size (`_apply_tick_cap!`, src/to_vegalite.jl; recorded in
+    // `_aov.tickCap`) is dropped, so the compiled axes carry Vega-Lite's own
+    // count, which the tick rule replaces (`_tickRulePatch`; an axis the rule
+    // leaves alone gets back the 7 or 5 it had). That count is a fallback
+    // for a renderer without the rule; an authored count (`config.axis*`,
+    // an encoding's `axis.tickCount`) is kept.
     _capTicks: function(id, s) {
         if (!s || typeof s !== 'object') return s;
         this._listedTicks(s);
-        if (s.hconcat || s.concat) return s;
-        var self = this, el = self._els[id] || self._plotElement(id);
-        // A `vconcat` stack's panels share one width; its tallest panel decides y.
-        var views = s.vconcat ? s.vconcat.filter(function(c) { return c && typeof c === 'object'; }) : [s.spec || s];
-        if (!views.length) return s;
-        var size = {x: views[0].width, y: s.vconcat ? Math.max.apply(null, views.map(function(c) {
-            return typeof c.height === 'number' ? c.height : 0; })) : views[0].height};
-        if (size.x === 'container') size.x = el ? el.clientWidth : null;
-        var binned = {x: false, y: false};
-        views.forEach(function(inner) {
-            (Array.isArray(inner.layer) ? inner.layer : [inner]).forEach(function(u) {
-                var enc = Object.assign({}, inner.encoding || {}, (u && u.encoding) || {});
-                ['x', 'y'].forEach(function(ch) { if (enc[ch] && enc[ch].bin) binned[ch] = true; });
-            });
-        });
-        var cfg = s.config = s.config || {};
-        if (cfg.axis && cfg.axis.tickCount !== undefined) return s;
-        [['x', 'axisX'], ['y', 'axisY']].forEach(function(p) {
-            var n = size[p[0]], cap = self._TICK_CAP[p[0]];
-            if (binned[p[0]] || typeof n !== 'number' || Math.ceil(n / 40) <= cap) return;
-            if (cfg[p[1]] && cfg[p[1]].tickCount !== undefined) return;
-            cfg[p[1]] = Object.assign({}, cfg[p[1]] || {}, {tickCount: cap});
+        var cap = s._aov && s._aov.tickCap, cfg = s.config;
+        if (!cap || typeof cap !== 'object' || !cfg || typeof cfg !== 'object') return s;
+        Object.keys(cap).forEach(function(key) {
+            var g = cfg[key];
+            if (!g || typeof g !== 'object' || g.tickCount !== cap[key]) return;
+            g = cfg[key] = Object.assign({}, g);
+            delete g.tickCount;
+            if (!Object.keys(g).length) delete cfg[key];
         });
         return s;
     },
+
+    // --- Tick spacing ---
+    // Ticks on a continuous number axis are at least 90 px apart on x and
+    // 42 px apart on y, with the step rounded up to 1, 2 or 5 times a power
+    // of ten: the rule of the hand-made explainer pictures (`niceTicks`,
+    // BayesianRegressionReports explainers/page/plot.js; snag
+    // `i-compared-the-a-8c101254`, decision `1cvwe8d`). Vega rounds the step
+    // span / count to the NEAREST such number, so a count of one tick per
+    // 42 px can still draw them half as far apart: 0, 0.2, …, 1.2 on a
+    // 162 px plot of 0–1.15, where the pictures show 0, 0.5, 1. So each such
+    // axis computes its count in the view, from its drawn length and its
+    // scale's domain, as the count of the rounded-up step, which Vega's tick
+    // generator then lands on exactly: at most floor(length / 90) ticks on x
+    // (at least 3) and round(length / 42) on y (at least 2), and where fewer
+    // than two multiples of that step lie in the domain, the next finer step
+    // (5, 2, 1, 0.5, …; two steps down always fit two), as one tick gives no
+    // scale to read a magnitude from. A resize, a zoom or new rows change
+    // the count with the length or the domain. A domain of no width keeps
+    // Vega-Lite's count.
+    // The rule replaces Vega-Lite's own count (`ceil(<size>/40)`) on an
+    // axis that lists no values, of a linear, pow or sqrt scale that bins
+    // nothing; a count the figure sets is compiled as a number and stays,
+    // and log, time, binned and category axes keep the ticks they had: a
+    // time, utc, log or symlog axis that takes Vega-Lite's count (or none)
+    // asks for 7 across and 5 up, or one per 40 px where fewer fit, as every
+    // axis did before (the lowering's `_TICK_CAP`, and this runtime's for a
+    // container-sized plot).
+    // LOCKSTEP: the Julia patch for vsave (src/tick_rule.jl).
+    /* standalone */ _tickRulePatch: function(vg) {
+        var defaultCount = /^ceil\([A-Za-z_$][\w$]*\/40\)$/;
+        var types = ['linear', 'pow', 'sqrt'], capped = ['time', 'utc', 'log', 'symlog'];
+        var orients = {bottom: true, top: true, left: false, right: false};
+        function tickRuleExpr(scale, across, fallback) {
+            var S = JSON.stringify(scale), D = 'domain(' + S + ')', R = 'abs(span(' + D + '))';
+            var L = 'abs(span(range(' + S + ')))';
+            var n = across ? 'max(3, floor(' + L + ' / 90))' : 'max(2, round(' + L + ' / 42))';
+            var r = '(' + R + ' / ' + n + ')', p = 'pow(10, floor(log(' + r + ') / LN10))', m = '(' + r + ' / ' + p + ')';
+            var j = '((' + m + ' > 1.000000001) + (' + m + ' > 2.000000001) + (' + m + ' > 5.000000001))';
+            var lo = 'min(' + D + '[0], peek(' + D + '))', hi = 'max(' + D + '[0], peek(' + D + '))';
+            var step = function(t) { return '(' + p + ' * ' + t + '[' + j + '])'; };
+            var fits = function(s) { return '(floor(' + hi + ' / ' + s + ' + 1e-9) - ceil(' + lo + ' / ' + s + ' - 1e-9) >= 1)'; };
+            var a = step('[1, 2, 5, 10]'), b = step('[0.5, 1, 2, 5]'), c = step('[0.2, 0.5, 1, 2]');
+            return 'isFinite(' + r + ') && ' + r + ' > 0 ? ' + R + ' / (' + fits(a) + ' ? ' + a + ' : ' + fits(b) + ' ? ' + b + ' : ' + c + ') : ' + fallback;
+        }
+        function tickCapExpr(scale, across) {
+            return 'min(' + (across ? 7 : 5) + ', ceil(abs(span(range(' + JSON.stringify(scale) + '))) / 40))';
+        }
+        (function walk(g, scales) {
+            scales = Object.assign({}, scales);
+            (g.scales || []).forEach(function(s) { if (s && typeof s.name === 'string') scales[s.name] = s; });
+            (g.axes || []).forEach(function(a) {
+                var t = a.tickCount, s = scales[a.scale], across = orients[a.orient];
+                if (!s || across === undefined || a.values !== undefined) return;
+                var own = t && typeof t.signal === 'string' && defaultCount.test(t.signal), type = s.type || 'linear';
+                if (own && types.indexOf(type) !== -1 && !s.bins) {
+                    a.tickCount = {signal: tickRuleExpr(a.scale, across, t.signal)};
+                    return;
+                }
+                if ((own || t === undefined) && capped.indexOf(type) !== -1) a.tickCount = {signal: tickCapExpr(a.scale, across)};
+            });
+            (g.marks || []).forEach(function(m) { if (m.type === 'group') walk(m, scales); });
+        })(vg, {});
+        return vg;
+    } /* end standalone */,
 
     // The `calculate` expression of a ribbon interval drawing's dodge on
     // the ribbon's own x axis: `field` moved by the step of the row's
@@ -10790,7 +11554,7 @@ window.AoV = window.AoV || {
                     spec.width = 'container';
                     spec.autosize = {type: 'pad', contains: 'padding'};
                     var kept = {};
-                    ['frame', 'link', 'readout', 'select'].forEach(function(k) { if (spec._aov[k] !== undefined) kept[k] = spec._aov[k]; });
+                    ['frame', 'link', 'readout', 'select', 'yAir', 'zeroLine'].forEach(function(k) { if (spec._aov[k] !== undefined) kept[k] = spec._aov[k]; });
                     delete spec._aov;
                     if (Object.keys(kept).length) spec._aov = kept;
                 }
