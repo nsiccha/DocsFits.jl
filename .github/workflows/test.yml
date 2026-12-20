@@ -25,40 +25,8 @@ jobs:
         with:
           version: ${{ matrix.julia-version }}
       - uses: julia-actions/cache@v3
-      # Source dependencies, cloned outside the checkout and developed in
-      # one batch with the package (ci skill §5, §5.2). Every [sources] table in these
-      # throwaway copies is stripped first: Julia 1.11+ honours them, and a url/rev
-      # source conflicts with the path develop (ci skill §5.1).
-      - name: Provide source dependencies
-        shell: bash
-        run: |
-          deps="$RUNNER_TEMP/ci-deps"
-          mkdir -p "$deps"
-          git clone -q https://github.com/nsiccha/Treebars.jl "$deps/Treebars.jl"
-          git clone -q -b dev https://github.com/nsiccha/HTMX.jl "$deps/HTMX.jl"
-          git clone -q -b devibe https://github.com/nsiccha/HTMXObjects.jl "$deps/HTMXObjects.jl"
-          git clone -q -b pre-inference https://github.com/nsiccha/DynamicObjects.jl "$deps/DynamicObjects.jl"
-          git clone -q -b dev https://github.com/nsiccha/AlgebraOfVega.jl "$deps/AlgebraOfVega.jl"
-          julia --project=test -e '
-            import TOML
-            deps = joinpath(ENV["RUNNER_TEMP"], "ci-deps")
-            source = TOML.parsefile("Project.toml")["sources"]["PrecompileTools"]
-            pct = joinpath(deps, "PrecompileTools.jl")
-            run(`git clone -q $(source["url"]) $pct`)
-            run(`git -C $pct checkout -q $(source["rev"])`)
-            clones = [joinpath(deps, name) for name in ("PrecompileTools.jl", "Treebars.jl", "HTMX.jl", "HTMXObjects.jl", "DynamicObjects.jl", "AlgebraOfVega.jl")]
-            for dir in [pwd(), joinpath(pwd(), "test"), clones...]
-              project = joinpath(dir, "Project.toml")
-              spec = TOML.parsefile(project)
-              haskey(spec, "sources") || continue
-              delete!(spec, "sources")
-              open(io -> TOML.print(io, spec), project, "w")
-            end
-            using Pkg
-            Pkg.develop([PackageSpec(path=pwd()); [PackageSpec(path=clone) for clone in clones]])
-            Pkg.instantiate()'
-          # The README installation test needs the package's original [sources].
-          git restore --worktree -- Project.toml
+      - name: Install dependencies
+        run: julia --project=test .github/install.jl
       - name: Run tests
         run: julia --project=test test/runtests.jl
       - uses: actions/setup-node@v7

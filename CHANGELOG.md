@@ -5,6 +5,15 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.7
+
+- Reading `fit.draws` and then requesting the summary from a fresh fit reuses
+  the same sample. Draws and sampler information now share one local cache
+  entry. Existing summaries and archives still work. Requesting draws or
+  rebuilding a missing summary from an older split cache samples once afresh.
+- `results_table` accepts a one-pass iterator of column and heading pairs,
+  preserving their order and labels.
+
 ## 0.1.6
 
 - Requires DynamicObjects 0.5.64. Fitting a new key for a label retires the

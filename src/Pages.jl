@@ -18,8 +18,9 @@ export results_table, quantity_table, receipt_table, vega_figure, fit_figure
     results_table(fit, name; kwargs...)
 
 Render rows of a table (any Tables.jl source, or table `name` of a docs fit) as
-a Markdown table. `columns` pairs each column with its heading (default: every
-column under its own name); `select` keeps the rows it returns `true` for.
+a Markdown table. `columns` is an iterator of column names paired with headings
+(default: every column under its own name). It is consumed once. `select`
+keeps the rows it returns `true` for.
 Floating-point cells are rounded to `sigdigits` significant digits.
 """
 function results_table(table; columns=nothing, select=row -> true, sigdigits::Integer=4)
@@ -27,18 +28,24 @@ function results_table(table; columns=nothing, select=row -> true, sigdigits::In
     # schema inspection and row rendering; native column tables need no copy.
     table_columns = Tables.columns(table)
     names = Tables.columnnames(table_columns)
-    columns = isnothing(columns) ? [name => string(name) for name in names] : columns
-    for (column, _) in columns
-        column in names || throw(ArgumentError(
-            "the table has no column `$column`; it has $(join(map(string, names), ", "))"))
+    chosen, headings = if isnothing(columns)
+        names, string.(names)
+    else
+        # A caller's column selection can itself be a one-pass iterator.
+        available = Set(names)
+        selected = Symbol[]
+        labels = String[]
+        for (column, heading) in columns
+            column in available || throw(ArgumentError(
+                "the table has no column `$column`; it has $(join(names, ", "))"))
+            push!(selected, column)
+            push!(labels, String(heading))
+        end
+        selected, labels
     end
-    cells = [[String(heading) for (_, heading) in columns]]
-    for row in Tables.namedtupleiterator(table_columns)
-        select(row) || continue
-        push!(cells, [cell_text(getproperty(row, column); sigdigits) for (column, _) in columns])
+    selected_table(table_columns, select, headings, fill(:l, length(chosen))) do row
+        (cell_text(getproperty(row, column); sigdigits) for column in chosen)
     end
-    length(cells) > 1 || throw(ArgumentError("no rows selected"))
-    return markdown_table(cells, fill(:l, length(columns)))
 end
 
 results_table(fit::DocsFit, name::Symbol; kwargs...) = results_table(fit_table(fit, name); kwargs...)
@@ -46,7 +53,21 @@ results_table(fit::DocsFit, name::Symbol; kwargs...) = results_table(fit_table(f
 # A Markdown table cell is a vector of inline elements. A bare String cell reaches
 # Documenter as one interpolated value per character: a warning each, and no
 # Markdown escaping.
-markdown_table(rows, align) = Markdown.MD([Markdown.Table([Any[Any[text] for text in row] for row in rows], align)])
+inline_row(row) = Any[Any[text] for text in row]
+
+function selected_table(format, columns, select, headings, align)
+    rows = (format(row) for row in Tables.namedtupleiterator(columns) if select(row))
+    return markdown_table(headings, rows, align)
+end
+
+function markdown_table(headings, rows, align)
+    cells = [inline_row(headings)]
+    for row in rows
+        push!(cells, inline_row(row))
+    end
+    length(cells) > 1 || throw(ArgumentError("no rows selected"))
+    return Markdown.MD([Markdown.Table(cells, align)])
+end
 
 cell_text(value::AbstractFloat; sigdigits) = isfinite(value) ? string(round(value; sigdigits)) : string(value)
 cell_text(value::Union{Nothing,Missing}; sigdigits) = ""
@@ -73,16 +94,13 @@ function quantity_table(table; select=row -> true, sigdigits::Integer=4)
     isempty(missing_columns) || throw(ArgumentError(
         "a quantity table needs the columns $(join(QUANTITY_COLUMNS, ", ")); this one lacks " *
         join(missing_columns, ", ")))
-    cells = [["quantity", "unit", "", "median", "95 % interval", "R-hat", "bulk ESS", "tail ESS"]]
-    for row in Tables.namedtupleiterator(table_columns)
-        select(row) || continue
+    headings = ("quantity", "unit", "", "median", "95 % interval", "R-hat", "bulk ESS", "tail ESS")
+    selected_table(table_columns, select, headings, [:l, :l, :l, :r, :r, :r, :r, :r]) do row
         interval = string("[", cell_text(row.q025; sigdigits), ",\u00a0", cell_text(row.q975; sigdigits), "]")   # one line: a no-break space
-        push!(cells, [cell_text(row.quantity; sigdigits), cell_text(row.unit; sigdigits),
-                      cell_text(row.description; sigdigits), cell_text(row.median; sigdigits), interval,
-                      cell_text(row.rhat; sigdigits=4), ess_text(row.ess_bulk), ess_text(row.ess_tail)])
+        (cell_text(row.quantity; sigdigits), cell_text(row.unit; sigdigits),
+         cell_text(row.description; sigdigits), cell_text(row.median; sigdigits), interval,
+         cell_text(row.rhat; sigdigits=4), ess_text(row.ess_bulk), ess_text(row.ess_tail))
     end
-    length(cells) > 1 || throw(ArgumentError("no rows selected"))
-    return markdown_table(cells, [:l, :l, :l, :r, :r, :r, :r, :r])
 end
 
 quantity_table(fit::DocsFit, name::Symbol; kwargs...) = quantity_table(fit_table(fit, name); kwargs...)
@@ -97,11 +115,7 @@ The fit's receipt as a two-column table: what the page's numbers are the
 numbers of.
 """
 function receipt_table(fit::DocsFit)
-    cells = [["", ""]]
-    for (key, value) in fit_receipt(fit)
-        push!(cells, [key, value])
-    end
-    return markdown_table(cells, [:l, :l])
+    return markdown_table(("", ""), fit_receipt(fit), [:l, :l])
 end
 
 """

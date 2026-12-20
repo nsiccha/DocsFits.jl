@@ -12,7 +12,7 @@ using DynamicObjects
 using Dates: Dates, now
 using Downloads: Downloads
 using SHA: sha256
-using Serialization: deserialize
+using Serialization: deserialize, serialize
 using Tar: Tar
 import Tables
 
@@ -143,14 +143,42 @@ samples.
     __cache_base__ = joinpath(store.cache, "summaries")
     @versioned key = DynamicObjects.canonical_hash((program, data, settings, seed, harness.version))
     fit_run = FitRun(__self__)
-    draws = fit_run.draws
+    draws = fit_run.sampled.draws
     "Summarizing the fit"
-    @cached summary = summarize_fit(__self__, fit_run.draws, fit_run.info)
+    @cached summary = summarize_fit(__self__, fit_run.sampled)
 end
 
 function DocsFit(label::AbstractString; program, data, settings, seed::Integer,
                  harness::Harness, store::FitStore, command::AbstractString)
     DocsFit(String(label), program, data, settings, Int(seed), harness, store, String(command))
+end
+
+# One sampler call produces one indivisible cache entry. Saving draws and
+# diagnostics independently can mix runs after a draws-only read or a cache miss.
+struct FitSample
+    draws::Array{Float64,3}
+    info::NamedTuple
+end
+
+# DynamicObjects owns atomic publication and the aligned, read-only array block.
+# Put the small metadata first so the numeric block runs to the end of the file.
+function DynamicObjects.save(fmt::Val{:mmap}, path::AbstractString, sample::FitSample)
+    bytes = open(path, "w") do io
+        serialize(io, sample.info)
+        DynamicObjects.save(fmt, io, sample.draws)
+        position(io)
+    end
+    filesize(path) == bytes || error("incomplete write of sampled fit to $path")
+    return sample
+end
+
+function DynamicObjects.load(fmt::Val{:mmap}, path::AbstractString, ::Type{FitSample})
+    open(path) do io
+        info = deserialize(io)::NamedTuple
+        draws = DynamicObjects.load(fmt, io, Array{Float64,3})
+        eof(io) || error("unexpected bytes after sampled fit in $path")
+        FitSample(draws, info)
+    end
 end
 
 """
@@ -165,9 +193,7 @@ release asset carries only the summary entry.
     __cache_base__ = joinpath(fit.store.cache, "draws")
     @versioned key = fit.key
     "Sampling the fit"
-    sampled = sample_fit(fit)
-    @mmap draws::Array{Float64,3} = sampled.draws
-    @cached info = sampled.info
+    @mmap sampled::FitSample = sample_fit(fit)
 end
 
 function sample_fit(fit)
@@ -187,10 +213,11 @@ function sample_fit(fit)
     rest = Base.structdiff(out, NamedTuple{(:draws,)})
     info = (; started=Dates.format(started, "yyyy-mm-dd HH:MM:SS"),
               seconds=round(seconds; digits=1), rest...)
-    return (; draws=Array{Float64,3}(draws), info)
+    return FitSample(Array{Float64,3}(draws), info)
 end
 
-function summarize_fit(fit, draws, info)
+function summarize_fit(fit, sample::FitSample)
+    (; draws, info) = sample
     summarize = fit.harness.summarize
     isnothing(summarize) && throw(ArgumentError(
         "the docs fit `$(fit.label)` (key $(fit.key)) has no summarizer in this environment " *
