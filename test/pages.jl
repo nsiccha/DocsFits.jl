@@ -56,8 +56,9 @@ Base.iterate(source::OnePassRows, state...) = iterate(source.rows, state...)
                       for row in table.rows for cell in row)
         end
         chosen = [:median => "Estimate", :quantity => "Name"]
-        @test string(results_table(source(); columns=chosen, sigdigits=2)) ==
-              string(results_table(rows; columns=chosen, sigdigits=2))
+        expected = string(results_table(rows; columns=chosen, sigdigits=2))
+        @test string(results_table(source(); columns=chosen, sigdigits=2)) == expected
+        @test string(results_table(source(); columns=Iterators.Stateful(chosen), sigdigits=2)) == expected
         @test_throws ArgumentError results_table(source(); columns=[:absent => "Absent"])
     end
 

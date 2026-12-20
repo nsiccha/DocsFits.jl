@@ -9,22 +9,17 @@
         @test receipt["seed"] == string(seed)
         @test @is_cached(fit.summary)
         run = fit.fit_run
-        @test @is_cached(run.draws)
-        @test @is_cached(run.info)
+        @test @is_cached(run.sampled)
         return summary
     end
 
     store = store_at(mktempdir())
     seed11 = read_seed(store, 11, 1)
-    # Keep a copy of this cache, holding only the seed 11 fit, for the
-    # rebuild cases below.
-    pristine = store_at(mktempdir())
-    cp(store.cache, pristine.cache)
 
     # Hold the seed 11 draws mapped while the key changes. Windows then
     # refuses to delete their file, yet the old run must not be reused.
     sampled = SAMPLER_CALLS[]
-    mapped = toy_fit(store; seed=11).fit_run.draws
+    mapped = toy_fit(store; seed=11).draws
     @test SAMPLER_CALLS[] == sampled
     snapshot = copy(mapped)
     @test read_seed(store, 11, 0) == seed11
@@ -34,22 +29,60 @@
     earlier = toy_fit(store; seed=11)
     run = earlier.fit_run
     @test !@is_cached(earlier.summary)
-    @test !@is_cached(run.draws)
-    @test !@is_cached(run.info)
+    @test !@is_cached(run.sampled)
     @test read_seed(store, 11, 1).tables == seed11.tables
     @test mapped == snapshot
+end
 
-    # A missing summary can also be rebuilt from a complete saved run.
-    for (removed, calls) in ((:none, 0), (:draws, 1), (:info, 1))
-        store = store_at(mktempdir())
-        cp(pristine.cache, store.cache)
-        fit = toy_fit(store; seed=11)
-        run = fit.fit_run
-        rm(@cache_path(fit.summary))
-        removed === :draws && rm(@cache_path(run.draws))
-        removed === :info && rm(@cache_path(run.info))
-        @test read_seed(store, 11, calls).tables == seed11.tables
+@testset "draws and receipt always come from the same sample" begin
+    function check_run(dir)
+        calls = Ref(0)
+        function sample(fit)
+            run = (calls[] += 1)
+            (; draws=fill(Float64(run), 1, 2, 1), run)
+        end
+        summarize(fit, draws, info) = (; result=(; value=[first(draws)], number=[info.run]))
+        harness = Harness(1; sample, summarize)
+        store = store_at(dir)
+        fresh() = toy_fit(store; harness)
+
+        # A draws-only request used to leave half a run for the next reader.
+        @test first(fresh().draws) == 1
+        @test calls[] == 1
+        reader = fresh()
+        summary = reader.summary
+        @test calls[] == 1
+        @test summary.tables.result == (; value=[1.0], number=[1])
+        @test Dict(summary.receipt)["run"] == "1"
+        @test docs_summary(fresh()) == summary
+
+        rm(@cache_path(reader.summary))
+        @test fresh().summary == summary
+        @test calls[] == 1
+
+        # Use copies so a live mapping cannot prevent removal on Windows.
+        for damage in ("missing", "truncated")
+            backup = store_at(mkdir(joinpath(dir, damage)))
+            cp(store.cache, backup.cache)
+            fit = toy_fit(backup; harness)
+            run = fit.fit_run
+            rm(@cache_path(fit.summary))
+            path = @cache_path(run.sampled)
+            next_run = calls[] + 1
+            rebuilt = if damage == "missing"
+                rm(path)
+                fit.summary
+            else
+                open(io -> truncate(io, filesize(io) - 1), path, "r+")
+                @test_logs (:warn,) match_mode=:any fit.summary
+            end
+            @test calls[] == next_run
+            @test rebuilt.tables.result == (; value=[Float64(next_run)], number=[next_run])
+            @test Dict(rebuilt.receipt)["run"] == string(next_run)
+            @test docs_summary(toy_fit(backup; harness)) == rebuilt
+        end
     end
+    mktempdir(check_run)
 end
 
 # Isolated toy stores only. No sampler on the docs or publication paths,
