@@ -18,6 +18,9 @@
        _syncScrollFrame). The ring stays inside the frame, where a clipping
        ancestor cannot cut it off, and follows the text colour in both themes. */
     .aov-plot-area:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+    /* So is a plot with a readout, whose arrow keys step through the x values
+       (the runtime's _readoutKey). */
+    [data-aov-readout]:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
     /* A plot or data table that scrolls sideways in its frame fades out at
        each edge it continues past (`data-aov-continues`, kept current by the
        runtime's _syncFrameEdges as the reader scrolls). A touch screen or an
