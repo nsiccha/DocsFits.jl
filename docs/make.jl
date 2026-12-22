@@ -29,16 +29,6 @@ makedocs(
     warnonly = Documenter.except(:eval_block),
 )
 
-# Ensure a root index.html redirect exists
-let redirect = joinpath(@__DIR__, "build", "index.html")
-    isfile(redirect) || write(redirect, """
-    <!DOCTYPE html>
-    <html><head>
-    <meta http-equiv="refresh" content="0; url=dev/">
-    </head><body>Redirecting to <a href="dev/">dev</a>...</body></html>
-    """)
-end
-
 DocumenterVitepress.deploydocs(
     repo = "github.com/nsiccha/DocsFits.jl",
     devbranch = "master",
