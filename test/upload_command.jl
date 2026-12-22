@@ -21,6 +21,7 @@ using Test, SHA, DocsFits
             "curl" => raw"""
                 #!/bin/sh
                 [ "$1" = -fsSL ] && [ "$3" = -o ] || exit 93
+                [ "$2" = "$DOCSFITS_TEST_URL" ] || exit 94
                 cp "$DOCSFITS_TEST_ASSET" "$4"
                 """,
         )
@@ -29,14 +30,17 @@ using Test, SHA, DocsFits
             write(path, body)
             chmod(path, 0o755)
         end
-        store = FitStore(; repo="example/fixture", cache=joinpath(work, "cache"))
+        # The block checks the address docs builds read, not a second spelling of it.
+        store = FitStore(; repo="example/fixture", cache=joinpath(work, "cache"),
+                         url="https://assets.example.invalid/a'quoted path")
         corrupt = joinpath(work, "corrupt.tar")
         write(corrupt, "corrupt bytes")
         function run_upload(packed; host, download=packed.path)
             block = upload_command(packed; host)
             cmd = Cmd(`bash -c $block`; dir=work)
             cmd = addenv(cmd, "PATH" => bin * ":" * ENV["PATH"],
-                         "DOCSFITS_TEST_ASSET" => download)
+                         "DOCSFITS_TEST_ASSET" => download,
+                         "DOCSFITS_TEST_URL" => store.url * "/" * packed.name)
             logfile = joinpath(work, "command.log")
             process = open(logfile, "w") do output
                 run(pipeline(ignorestatus(cmd); stdout=output, stderr=output))

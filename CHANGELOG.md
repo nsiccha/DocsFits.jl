@@ -5,6 +5,18 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.8
+
+- A receipt records the commit, uncommitted changes, host and versions of the
+  run that sampled the fit. It used to read them when the summary was built, so
+  a summary rebuilt from saved draws, or a commit made while the sampler ran,
+  named a source that did not produce the numbers. Existing summaries, archives
+  and keys are unchanged. Draws saved by 0.1.7 are sampled once afresh when they
+  are read or a missing summary is rebuilt from them.
+- `upload_command` checks the uploaded bytes at the store's `url`, the address
+  docs builds download from. Stores with the default `url` are unaffected.
+- The guide constructs each page's fit once in `docs/make.jl`.
+
 ## 0.1.7
 
 - Reading `fit.draws` and then requesting the summary from a fresh fit reuses

@@ -153,18 +153,20 @@ function DocsFit(label::AbstractString; program, data, settings, seed::Integer,
     DocsFit(String(label), program, data, settings, Int(seed), harness, store, String(command))
 end
 
-# One sampler call produces one indivisible cache entry. Saving draws and
-# diagnostics independently can mix runs after a draws-only read or a cache miss.
+# One sampler call produces one indivisible cache entry: its draws, the sampler's
+# information and the receipt of the run. Saved apart, or read again when the
+# summary is built, they can describe different runs.
 struct FitSample
     draws::Array{Float64,3}
     info::NamedTuple
+    receipt::Vector{Pair{String,String}}
 end
 
 # DynamicObjects owns atomic publication and the aligned, read-only array block.
 # Put the small metadata first so the numeric block runs to the end of the file.
 function DynamicObjects.save(fmt::Val{:mmap}, path::AbstractString, sample::FitSample)
     bytes = open(path, "w") do io
-        serialize(io, sample.info)
+        serialize(io, (sample.info, sample.receipt))
         DynamicObjects.save(fmt, io, sample.draws)
         position(io)
     end
@@ -174,17 +176,17 @@ end
 
 function DynamicObjects.load(fmt::Val{:mmap}, path::AbstractString, ::Type{FitSample})
     open(path) do io
-        info = deserialize(io)::NamedTuple
+        info, receipt = deserialize(io)::Tuple{NamedTuple,Vector{Pair{String,String}}}
         draws = DynamicObjects.load(fmt, io, Array{Float64,3})
         eof(io) || error("unexpected bytes after sampled fit in $path")
-        FitSample(draws, info)
+        FitSample(draws, info, receipt)
     end
 end
 
 """
-The sampling side of a [`DocsFit`](@ref): its draws and the sampler's
-information, cached apart from the summary (under `cache/draws`), so that the
-release asset carries only the summary entry.
+The sampling side of a [`DocsFit`](@ref): its draws, the sampler's information
+and the receipt of the run, cached apart from the summary (under `cache/draws`),
+so that the release asset carries only the summary entry.
 """
 @dynamicstruct struct FitRun
     fit
@@ -201,6 +203,8 @@ function sample_fit(fit)
     isnothing(sample) && throw(ArgumentError(
         "the docs fit `$(fit.label)` (key $(fit.key)) has no sampler in this environment " *
         "(its Harness has no `sample`). Run it where it can sample: $(fit.command)"))
+    # Read before sampling: a commit made during a long run did not produce its draws.
+    source = source_state(fit.store.source)
     started = now()
     seconds = @elapsed out = sample(fit)
     out isa NamedTuple && haskey(out, :draws) || throw(ArgumentError(
@@ -213,7 +217,7 @@ function sample_fit(fit)
     rest = Base.structdiff(out, NamedTuple{(:draws,)})
     info = (; started=Dates.format(started, "yyyy-mm-dd HH:MM:SS"),
               seconds=round(seconds; digits=1), rest...)
-    return FitSample(Array{Float64,3}(draws), info)
+    return FitSample(Array{Float64,3}(draws), info, receipt_entries(fit, source, info))
 end
 
 function summarize_fit(fit, sample::FitSample)
@@ -231,21 +235,26 @@ function summarize_fit(fit, sample::FitSample)
             "`summarize` of the docs fit `$(fit.label)` returned a $(typeof(table)), which is not a table"))
         Tables.columntable(table)
     end
-    return (; key=fit.key, tables=columns, receipt=receipt_entries(fit, info))
+    return (; key=fit.key, tables=columns, receipt=sample.receipt)
 end
 
-function receipt_entries(fit, info)
+function source_state(directory)
     git(args...) = try
-        readchomp(pipeline(`git -C $(fit.store.source) $args`; stderr=devnull))
+        readchomp(pipeline(`git -C $directory $args`; stderr=devnull))
     catch
         nothing
     end
     status = git("status", "--porcelain")
+    return (; commit=something(git("rev-parse", "HEAD"), "unavailable"),
+              uncommitted_changes=isnothing(status) ? "unavailable" : isempty(status) ? "none" : "yes")
+end
+
+function receipt_entries(fit, source, info)
     harness = fit.harness
     entries = Pair{String,String}[
         "key" => fit.key,
-        "commit" => something(git("rev-parse", "HEAD"), "unavailable"),
-        "uncommitted_changes" => isnothing(status) ? "unavailable" : isempty(status) ? "none" : "yes",
+        "commit" => source.commit,
+        "uncommitted_changes" => source.uncommitted_changes,
         "started" => string(info.started),
         "host" => "$(Sys.KERNEL) $(Sys.ARCH), $(Sys.CPU_THREADS) CPU threads, $(Threads.nthreads()) Julia threads",
         "julia" => string(VERSION),
@@ -341,7 +350,8 @@ end
     fit_receipt(fit) -> Vector{Pair{String,String}}
 
 What the fit's numbers are the numbers of: key, commit, start time, host, Julia
-and package versions, harness, settings, seed and sampler information.
+and package versions, harness, settings, seed and sampler information, all as
+they were when the fit was sampled.
 """
 fit_receipt(fit::DocsFit) = docs_summary(fit).receipt
 
@@ -359,7 +369,8 @@ asset_name(fit::DocsFit) = string(fit.key, ".tar")
 
 Where a docs build downloads the fit's packed summary.
 """
-asset_url(fit::DocsFit) = string(fit.store.url, "/", asset_name(fit))
+asset_url(fit::DocsFit) = asset_url(fit.store, asset_name(fit))
+asset_url(store::FitStore, name) = string(store.url, "/", name)
 
 """
     MissingFitError
@@ -423,7 +434,7 @@ end
 
 function Base.show(io::IO, ::MIME"text/plain", packed::PackedFit)
     print(io, "PackedFit `", packed.label, "`\n  asset:  ", packed.name, "\n  path:   ", packed.path,
-          "\n  sha256: ", packed.sha256, "\n  url:    ", packed.store.url, "/", packed.name)
+          "\n  sha256: ", packed.sha256, "\n  url:    ", asset_url(packed.store, packed.name))
 end
 
 """
@@ -517,11 +528,11 @@ end
     upload_command(packed::PackedFit; host=nothing) -> String
 
 A bash block that uploads one packed summary as a release asset and checks that
-the public download serves exactly its bytes. It runs where `gh` is
-authenticated for the repository. With `host`, it first copies the asset from
-that host over `ssh` (the fit ran there); without, it reads `packed.path`
-locally. An asset of that name that is already in the release is left alone
-when it has the same bytes and fails the block otherwise.
+the store's `url`, where docs builds download it, serves exactly its bytes. It
+runs where `gh` is authenticated for the repository. With `host`, it first
+copies the asset from that host over `ssh` (the fit ran there); without, it
+reads `packed.path` locally. An asset of that name that is already in the
+release is left alone when it has the same bytes and fails the block otherwise.
 """
 function upload_command(packed::PackedFit; host::Union{Nothing,AbstractString}=nothing)
     # ssh joins its command arguments and a remote shell parses them again.
@@ -536,7 +547,7 @@ function upload_command(packed::PackedFit; host::Union{Nothing,AbstractString}=n
     tag=$(shell_quote(packed.store.tag))
     asset=$(shell_quote(packed.name))
     sha=$(shell_quote(packed.sha256))
-    url="https://github.com/\$repo/releases/download/\$tag/\$asset"
+    url=$(shell_quote(asset_url(packed.store, packed.name)))
     work="\$(mktemp -d)"
     trap 'rm -rf "\$work"' EXIT
     $fetch_asset
