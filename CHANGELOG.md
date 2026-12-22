@@ -13,6 +13,8 @@ floor.
   named a source that did not produce the numbers. Existing summaries, archives
   and keys are unchanged. Draws saved by 0.1.7 are sampled once afresh when they
   are read or a missing summary is rebuilt from them.
+- `upload_command` checks the uploaded bytes at the store's `url`, the address
+  docs builds download from. Stores with the default `url` are unaffected.
 
 ## 0.1.7
 

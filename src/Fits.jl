@@ -369,7 +369,8 @@ asset_name(fit::DocsFit) = string(fit.key, ".tar")
 
 Where a docs build downloads the fit's packed summary.
 """
-asset_url(fit::DocsFit) = string(fit.store.url, "/", asset_name(fit))
+asset_url(fit::DocsFit) = asset_url(fit.store, asset_name(fit))
+asset_url(store::FitStore, name) = string(store.url, "/", name)
 
 """
     MissingFitError
@@ -433,7 +434,7 @@ end
 
 function Base.show(io::IO, ::MIME"text/plain", packed::PackedFit)
     print(io, "PackedFit `", packed.label, "`\n  asset:  ", packed.name, "\n  path:   ", packed.path,
-          "\n  sha256: ", packed.sha256, "\n  url:    ", packed.store.url, "/", packed.name)
+          "\n  sha256: ", packed.sha256, "\n  url:    ", asset_url(packed.store, packed.name))
 end
 
 """
@@ -527,11 +528,11 @@ end
     upload_command(packed::PackedFit; host=nothing) -> String
 
 A bash block that uploads one packed summary as a release asset and checks that
-the public download serves exactly its bytes. It runs where `gh` is
-authenticated for the repository. With `host`, it first copies the asset from
-that host over `ssh` (the fit ran there); without, it reads `packed.path`
-locally. An asset of that name that is already in the release is left alone
-when it has the same bytes and fails the block otherwise.
+the store's `url`, where docs builds download it, serves exactly its bytes. It
+runs where `gh` is authenticated for the repository. With `host`, it first
+copies the asset from that host over `ssh` (the fit ran there); without, it
+reads `packed.path` locally. An asset of that name that is already in the
+release is left alone when it has the same bytes and fails the block otherwise.
 """
 function upload_command(packed::PackedFit; host::Union{Nothing,AbstractString}=nothing)
     # ssh joins its command arguments and a remote shell parses them again.
@@ -546,7 +547,7 @@ function upload_command(packed::PackedFit; host::Union{Nothing,AbstractString}=n
     tag=$(shell_quote(packed.store.tag))
     asset=$(shell_quote(packed.name))
     sha=$(shell_quote(packed.sha256))
-    url="https://github.com/\$repo/releases/download/\$tag/\$asset"
+    url=$(shell_quote(asset_url(packed.store, packed.name)))
     work="\$(mktemp -d)"
     trap 'rm -rf "\$work"' EXIT
     $fetch_asset
