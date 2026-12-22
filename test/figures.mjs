@@ -58,8 +58,13 @@ function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"p
   }
   const runtime = { embed(id, spec, options) {
     embeds.push({ id, spec, options })
-    // AoV may insert interval/ribbon controls beside its plot element.
-    if (controls) document.getElementById(id).insertAdjacentElement('afterend', element('aov-intervals'))
+    // AoV may insert interval/ribbon controls beside its plot, or beside the
+    // plot's scrolling frame when its parent is one.
+    if (controls) {
+      const plot = document.getElementById(id)
+      const framed = plot.parentElement?.className === 'aov-plot-area'
+      ;(framed ? plot.parentElement : plot).insertAdjacentElement('afterend', element('aov-intervals'))
+    }
     return Promise.resolve()
   } }
   const context = createContext({
@@ -89,14 +94,21 @@ test('raw fenced JSON reaches AoV unchanged with SVG and neutral boxplot options
     config: { boxplot: { median: { color: 'currentColor' }, rule: { color: 'currentColor' }, ticks: { fill: 'currentColor' } } } })
   assert.equal(f.wrapper.isConnected, false)
   assert.equal(f.nodes[0].className, 'vega-figure')
-  assert.equal(f.nodes[0].children[0].id, f.embeds[0].id)
+})
+
+test("a plot sits in AoV's scrolling frame, so a wide figure cannot widen the page", () => {
+  const f = fixture()
+  const [frame, ...rest] = f.nodes[0].children
+  assert.equal(frame.className, 'aov-plot-area')
+  assert.equal(frame.children[0].id, f.embeds[0].id)
+  assert.equal(rest.length, 0)
 })
 
 test('AoV sibling controls stay inside the figure without shifting page content', () => {
   const f = fixture({ controls: true })
   assert.equal(f.nodes.length, 2)
   assert.equal(f.nodes[1], f.receipt)
-  assert.equal(f.nodes[0].children[1].className, 'aov-intervals')
+  assert.deepEqual(f.nodes[0].children.map(child => child.className), ['aov-plot-area', 'aov-intervals'])
 })
 
 test('later routes retain existing hooks and embed each new fence once with unique ids', () => {

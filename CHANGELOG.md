@@ -5,6 +5,13 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.9
+
+- A figure wider than the page column scrolls inside its own frame. It used to
+  run past the column, so its right side was cut off and the page scrolled
+  sideways. Packages get this when they install the theme files again with
+  `vitepress_theme_install`.
+
 ## 0.1.8
 
 - A receipt records the commit, uncommitted changes, host and versions of the
