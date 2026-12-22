@@ -103,15 +103,24 @@ pre-release so it is never the repository's latest release.
 
 ## Render a fit on a page
 
+Construct each fit once in `docs/make.jl`, after including the fits file.
+Constructing it again in every block would emit its program and hash its data
+each time.
+
+```julia
+const WARFARIN_FIT = warfarin_pk(Harness(HARNESS_VERSION))
+```
+
+The page's blocks read it from `Main`:
+
 ````markdown
 ```@eval
-Main.DocsFits.quantity_table(Main.warfarin_pk(Main.DocsFits.Harness(Main.HARNESS_VERSION)), :population)
+Main.DocsFits.quantity_table(Main.WARFARIN_FIT, :population)
 ```
 
 ```@eval
 using AlgebraOfVega
-fit = Main.warfarin_pk(Main.DocsFits.Harness(Main.HARNESS_VERSION))
-Main.DocsFits.fit_figure(fit, :ppc; caption="Posterior predictive bands per subject") do rows
+Main.DocsFits.fit_figure(Main.WARFARIN_FIT, :ppc; caption="Posterior predictive bands per subject") do rows
     data(rows) * mapping(:time, :q50; layout=:subject) * lineribbon(bands=[:q025 => :q975, :q25 => :q75])
 end
 ```

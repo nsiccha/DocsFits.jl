@@ -15,6 +15,7 @@ floor.
   are read or a missing summary is rebuilt from them.
 - `upload_command` checks the uploaded bytes at the store's `url`, the address
   docs builds download from. Stores with the default `url` are unaffected.
+- The guide constructs each page's fit once in `docs/make.jl`.
 
 ## 0.1.7
 
