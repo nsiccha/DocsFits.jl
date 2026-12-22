@@ -30,11 +30,15 @@ function renderOne(wrapper: HTMLElement) {
 
   const host = document.createElement('div')
   host.className = 'vega-figure'
-  // AoV can add controls beside its plot. Keep those siblings inside one
-  // host so Vue hydration retains the surrounding Markdown nodes.
+  // A plot wider than the page column scrolls in AoV's frame. AoV adds controls
+  // beside that frame. Keep those siblings inside one host so Vue hydration
+  // retains the surrounding Markdown nodes.
+  const frame = document.createElement('div')
+  frame.className = 'aov-plot-area'
   const plot = document.createElement('div')
   do { plot.id = `docsfits-figure-${++nextFigure}` } while (document.getElementById(plot.id))
-  host.appendChild(plot)
+  frame.appendChild(plot)
+  host.appendChild(frame)
   wrapper.replaceWith(host)
   void AoV.embed(plot.id, spec, {
     actions: false,
