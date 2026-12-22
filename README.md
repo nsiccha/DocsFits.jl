@@ -71,7 +71,8 @@ quantity_table(fit, :population)
   (description and version), `settings`, `seed`, the version of each module in
   `harness.packages`, then `seconds` and every other field the harness's
   `sample(fit)` returned besides `draws` (divergent transitions, omitted chains,
-  ...).
+  ...). All of it describes the run that sampled the fit, also when the summary
+  is rebuilt from saved draws later.
 
 `sample(fit)` returns `(; draws, more...)`, `draws` being coordinates × draws ×
 chains. The harness version is part of the key: bump it when `sample` or

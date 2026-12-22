@@ -1,5 +1,5 @@
 using Test, Markdown, Sockets, Tar, Serialization, TOML
-using DynamicObjects: @is_cached, @cache_path, PropertyComputationError, unwrap_error
+using DynamicObjects: DynamicObjects, @is_cached, @cache_path, PropertyComputationError, unwrap_error
 using AlgebraOfVega
 import Documenter
 include(joinpath(@__DIR__, "toy.jl"))
