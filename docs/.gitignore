@@ -7,5 +7,5 @@ fits-cache/
 src/.vitepress/theme/docsfits-figure.ts
 
 # Generated from the installed AlgebraOfVega at docs build time.
-src/.vitepress/vega-runtime.mts
+src/.vitepress/vega-head.mts
 src/public/aov/

@@ -1,6 +1,6 @@
 // DocsFits' VitePress boundary: fenced JSON -> AlgebraOfVega's shared runtime.
-// Install AoV >= 0.2.104, its aov-runtime.js + aov.css, and the Vega trio from
-// vega_cdn_urls()/vega_sri_hashes(). Call setupVegaFigures in enhanceApp.
+// AlgebraOfVega's write_vitepress_head supplies the scripts and styles it needs.
+// Call setupVegaFigures in enhanceApp.
 //
 // Read textContent: Shiki splits JSON across spans; Markdown and Vue leave
 // fenced content untouched. If either runtime is unavailable, keep the fence

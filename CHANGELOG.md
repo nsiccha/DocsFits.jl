@@ -5,6 +5,14 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.10
+
+- The guide loads figure scripts with AlgebraOfVega's `write_vitepress_head`
+  (AlgebraOfVega 0.2.192). This site's own generator, `docs/vega-runtime.jl`,
+  which the guide pointed to before, is gone. A site that copied it can call
+  the new function instead: the generated module still exports
+  `vegaHead(base)`.
+
 ## 0.1.9
 
 - A figure wider than the page column scrolls inside its own frame. It used to

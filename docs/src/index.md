@@ -138,20 +138,33 @@ makedocs(...; warnonly=Documenter.except(:eval_block))
 
 Figures are fenced ```` ```vega-lite ```` blocks. Copy the theme script that
 draws them with `DocsFits.vitepress_theme_install("docs/src/.vitepress/theme")`,
-call `setupVegaFigures(router)` in the theme's `enhanceApp`, and install
-AlgebraOfVega 0.2.104 or later in the docs environment. Load the Vega trio using
-`vega_cdn_urls()` and `vega_sri_hashes()`, then the package's `aov.css` and
-`aov-runtime.js` from `vega_vendor_dir()`. AoV handles host colors, theme
+and call `setupVegaFigures(router)` in the theme's `enhanceApp`.
+
+The scripts and styles the figures need come from AlgebraOfVega 0.2.192 or
+later. Write them before `makedocs`:
+
+```julia
+using AlgebraOfVega
+write_vitepress_head("docs/src/.vitepress/vega-head.mts", "docs/src/public")
+```
+
+Then import the module in `config.mts` and add its entries to the `head` list:
+
+```ts
+import vegaHead from './vega-head.mts'
+
+export default defineConfig({
+  head: [
+    // the site's other entries
+    ...vegaHead(baseTemp.base),
+  ],
+})
+```
+
+Both outputs are written again on each build, so keep `vega-head.mts` and
+`public/aov/` out of version control. AlgebraOfVega handles host colors, theme
 changes, redraw errors and disposal on navigation. Missing scripts leave the
 specification readable; malformed JSON keeps its fence with a parse error.
-
-This site's [`docs/vega-runtime.jl`](https://github.com/nsiccha/DocsFits.jl/blob/master/docs/vega-runtime.jl)
-generates the VitePress head and copies the runtime and stylesheet to
-`docs/src/public/aov/` under content-hashed filenames. Call
-`write_vega_runtime("docs/src/.vitepress/vega-runtime.mts")` before `makedocs`,
-then import that module in `config.mts` and spread `vegaHead(baseTemp.base)`
-into `head`. The base prefix keeps the assets reachable on versioned docs URLs.
-These are generated build outputs, not maintained copies of the shared runtime.
 
 ## Constraints
 
