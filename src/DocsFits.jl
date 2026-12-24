@@ -10,19 +10,24 @@ tables a page shows and a receipt) travels as an asset of the package's
   transport). It stands on its own.
 - [`DocsFits.Pages`](@ref): Documenter helpers that render a fit's summary
   (tables, receipt, figures).
+- [`DocsFits.Lint`](@ref): a check of a documentation site's Markdown sources.
+  It needs no package, so it also runs where none is installed.
 """
 module DocsFits
 
 include("Fits.jl")
 include("Pages.jl")
+include("Lint.jl")
 
 using .Fits
 using .Pages
+using .Lint
 
 export DocsFit, FitStore, Harness, PackedFit, MissingFitError,
        docs_summary, fit_table, fit_receipt, asset_name, asset_url,
        pack, unpack!, fetch!, publish, upload_command, release_command
 export results_table, quantity_table, receipt_table, vega_figure, fit_figure
+export lint_docs
 
 """
     THEME_ASSETS

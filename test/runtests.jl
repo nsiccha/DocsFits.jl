@@ -315,4 +315,5 @@ end
     include("pages.jl")
     include("changelog.jl")
     include("install.jl")
+include("lint.jl")
 end

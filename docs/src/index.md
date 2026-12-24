@@ -169,6 +169,29 @@ Both outputs are written again on each build, so keep `vega-head.mts` and
 changes, redraw errors and disposal on navigation. Missing scripts leave the
 specification readable; malformed JSON keeps its fence with a parse error.
 
+## Check the pages
+
+[`lint_docs`](@ref DocsFits.Lint.lint_docs) checks the Markdown sources before the
+build and reports every problem at once: the navigation, code blocks that nothing
+executes, banned words, page lengths, examples without an executed block or a
+figure, links to missing pages, and generated files in Git.
+
+A check before landing often runs in a fresh clone, where no package is
+installed. `src/Lint.jl` needs none, so load that file at a fixed commit. This is
+a complete `docs/lint.jl`:
+
+```julia
+using Downloads
+const COMMIT = "…"  # the full SHA of a DocsFits commit
+include(Downloads.download("https://raw.githubusercontent.com/nsiccha/DocsFits.jl/$COMMIT/src/Lint.jl"))
+include("pages.jl")  # defines PAGES, the list that makedocs gets
+Lint.lint_docs(@__DIR__, PAGES; figure="fit_figure(")
+```
+
+`julia docs/lint.jl` is then the check, and `docs/make.jl` includes the same
+file. Differences between sites are options, such as the text that marks the end
+of an example, or a page whose code the documentation environment cannot run.
+
 ## Constraints
 
 - **Julia version.** The key is DynamicObjects' `canonical_hash`, which is the

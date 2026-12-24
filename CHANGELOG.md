@@ -11,6 +11,11 @@ floor.
   chart by it. They used to say only "AoV plot". A specification's own
   `description` still comes first. Packages get this when they install the theme
   files again with `vitepress_theme_install`; captions look the same.
+- `lint_docs(docs, pages; figure)` checks a documentation site's Markdown
+  sources: navigation, code blocks that nothing executes, banned words, page
+  lengths, examples, links between pages, and generated files in Git. It
+  replaces the separate scripts of the documentation sites. `src/Lint.jl` needs
+  no package, so a landing check can load that file alone.
 
 ## 0.1.10
 
