@@ -119,6 +119,11 @@ end
             message = try lint(docs; sources=[joinpath(docs, "code")]) catch e; e.msg end
             @test occursin("1 problem(s)", message) && occursin("b.jl: a docstring has a `julia` block", message)
         end
+        # Only docstrings are prose: not a comment, code in a docstring, or a call of `unlock`.
+        site("code/a.jl" => "# simply\n\"\"\"\nA robust `unlock`.\n\n```text\nsimply\n```\n\"\"\"\nf() = unlock(l)\n") do docs
+            message = try lint(docs; sources=[joinpath(docs, "code")]) catch e; e.msg end
+            @test occursin("1 problem(s)", message) && occursin("a.jl: \"robust\" is a banned word", message)
+        end
         site("README.md" => "```julia\ndose = 100\n```\n", "OTHER.md" => "```julia\ndose = 200\n```\n") do docs
             @test lint(docs; readme=joinpath(docs, "README.md")) === nothing
             @test_throws "differs from the first" lint(docs; readme=joinpath(docs, "OTHER.md"))

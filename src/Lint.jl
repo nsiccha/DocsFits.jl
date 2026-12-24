@@ -29,8 +29,9 @@ groups of `title => file`, with files relative to `docs/src`.
 - Prose has none of the words $(replace(match(r"\((.*?)\)", BANNED.pattern)[1], "|" => ", "))
   and "it's worth noting". Code is not prose, whether in a block or in backticks.
 - A guide has fewer than 1500 words and an example 800 to 1500, without code blocks.
-- An example has an `@example`, `@repl` or `@eval` block and contains `figure`, the call that draws
-  this site's figures (such as `"fit_figure("`), and each text in `example_contains`.
+- An example has an `@example`, `@repl` or `@eval` block. It contains `figure`,
+  the call that draws the figures of the site (such as `"fit_figure("`), and each
+  text in `example_contains`.
 - A link to another page leads to a file.
 - Git tracks no image, PDF or video in `docs`, except the files in `committed`,
   given relative to `docs`.
@@ -41,7 +42,7 @@ Options:
 - `bold=false`: prose has no bold text.
 - `documented`: names that must occur as a line of a `@docs` block.
 - `sources`: folders of Julia files whose docstrings must have no static block of
-  runnable code.
+  runnable code and no banned word.
 - `readme`: a file whose first `julia` block must equal the first `@example`
   block of `index.md`.
 """
@@ -78,7 +79,7 @@ function lint_docs(docs::AbstractString, pages; figure::AbstractString, example_
                 problem("$file:$(fence.line)", "the $(isempty(language) ? "unnamed" : "`$language`") block is not executed")
         end
         for (number, line) in enumerate(prose)
-            text = replace(line, r"`[^`]*`" => "", r"\]\([^)]*\)" => "]")
+            text = plain_text(line)
             for word in eachmatch(BANNED, text)
                 problem("$file:$number", "\"$(word.match)\" is a banned word")
             end
@@ -111,9 +112,13 @@ function lint_docs(docs::AbstractString, pages; figure::AbstractString, example_
     for folder in sources, (dir, _, files) in walkdir(folder), file in files
         endswith(file, ".jl") || continue
         for docstring in eachmatch(r"\"\"\"(.*?)\"\"\""s, read(joinpath(dir, file), String))
-            for fence in first(split_fences(split(docstring[1], r"\r?\n")))
+            fences, prose = split_fences(split(docstring[1], r"\r?\n"))
+            for fence in fences
                 fence.language in RUNNABLE &&
                     problem(joinpath(dir, file), "a docstring has a `$(fence.language)` block that is not executed")
+            end
+            for line in prose, word in eachmatch(BANNED, plain_text(line))
+                problem(joinpath(dir, file), "\"$(word.match)\" is a banned word")
             end
         end
     end
@@ -126,6 +131,9 @@ function lint_docs(docs::AbstractString, pages; figure::AbstractString, example_
     isempty(problems) || error("the documentation has $(length(problems)) problem(s):\n  " * join(problems, "\n  "))
     return nothing
 end
+
+# A line of prose without inline code and link addresses.
+plain_text(line) = replace(line, r"`[^`]*`" => "", r"\]\([^)]*\)" => "]")
 
 # Paths relative to `src` with forward slashes, as a navigation writes them.
 markdown_files(src) = sort!([replace(relpath(joinpath(dir, file), src), '\\' => '/')
