@@ -124,7 +124,14 @@ end
 A figure as a fenced ```` ```vega-lite ```` block holding the Vega-Lite
 specification as JSON. The VitePress theme script `docsfits-figure.ts`
 (installed by `DocsFits.vitepress_theme_install`) swaps a chart in for it at
-page load. A code fence is the one construct a generated string crosses
+page load, as a `<figure>` with `caption` as its `<figcaption>`. The caption is
+the italic paragraph after the block, so a figure written by hand in Markdown
+gets one the same way.
+
+A screen reader announces the chart by the specification's `description`, or
+else by the caption. A figure without either is announced only as a plot.
+
+A code fence is the one construct a generated string crosses
 untouched: Markdown does not read inside it and VitePress marks it `v-pre`.
 Without the runtime the block stays a readable JSON dump.
 """
@@ -141,7 +148,9 @@ end
 A figure drawn at docs build time: an AlgebraOfVega specification rendered as a
 [`vega_figure`](@ref). The second form builds the specification from table
 `name` of a docs fit, `build(table)`, so a figure is derived from the fit's
-summary and no image is committed:
+summary and no image is committed. Say what the reader should see in `caption`.
+If a screen reader needs other words, add `config(description="…")` to the
+specification.
 
 ```julia
 fit_figure(fit, :ppc; caption="Posterior predictive bands") do rows

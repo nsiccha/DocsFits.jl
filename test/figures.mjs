@@ -21,6 +21,7 @@ function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"p
     return {
       className, textContent: '', isConnected: false, attributes: {}, children: [],
       classList: { contains(name) { return this.node.className.split(' ').includes(name) } },
+      style: {},
       setAttribute(key, value) { this.attributes[key] = value },
       appendChild(child) { child.parentElement = this; this.children.push(child) },
       insertAdjacentElement(position, sibling) {
@@ -52,7 +53,7 @@ function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"p
   if (controls) nodes.push(receipt)
   const descendants = node => [node, ...(node.children || []).flatMap(descendants)]
   const document = {
-    createElement: () => element(),
+    createElement: tag => Object.assign(element(), { tagName: tag.toUpperCase() }),
     getElementById: id => nodes.flatMap(descendants).find(node => node.id === id),
     querySelectorAll: () => nodes.filter(node => node.isConnected && node.className.includes('language-vega-lite')),
   }
@@ -84,6 +85,20 @@ function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"p
   }
 }
 const plain = value => JSON.parse(JSON.stringify(value))
+// The page's DOM for `_text_` in a paragraph of its own, and for `_text_ more`.
+function paragraph(text, more) {
+  const childNodes = [{ tagName: 'EM', textContent: text }, ...(more ? [{ textContent: more }] : [])]
+  return { tagName: 'P', className: '', hidden: false, childNodes, textContent: text + (more ?? ''),
+    cloneNode(deep) { return { ...this, copy: true, childNodes: deep ? childNodes : [] } } }
+}
+function captioned(following) {
+  const f = fixture({ aov: false })
+  f.wrapper.nextElementSibling = following
+  f.nodes.push(following)
+  f.context.AoV = f.runtime
+  f.timers.shift()()
+  return f
+}
 
 test('raw fenced JSON reaches AoV unchanged with SVG and neutral boxplot options', () => {
   const spec = { mark: 'point', data: { values: [{ x: 1.23456789012345, label: '<$schema_>' }] },
@@ -102,6 +117,39 @@ test("a plot sits in AoV's scrolling frame, so a wide figure cannot widen the pa
   assert.equal(frame.className, 'aov-plot-area')
   assert.equal(frame.children[0].id, f.embeds[0].id)
   assert.equal(rest.length, 0)
+})
+
+test('the italic paragraph after a fence captions the figure and names its chart', () => {
+  const text = 'Median with 50 % and 95 % bands, "x" < 3'
+  const caption = paragraph(text)
+  const f = captioned(caption)
+  const [figure, following] = f.nodes
+  assert.equal(figure.tagName, 'FIGURE')
+  // AoV reads the name of a chart that has no `description` from here.
+  assert.equal(figure.attributes['data-aov-description'], text)
+  const figcaption = figure.children.at(-1)
+  assert.equal(figcaption.tagName, 'FIGCAPTION')
+  // A copy of the whole paragraph keeps the site's paragraph spacing.
+  const [copy] = figcaption.children
+  assert.ok(copy.copy && copy.tagName === 'P' && copy.childNodes[0].textContent === text)
+  assert.equal(copy.hidden, false)
+  // Vue counts the page's nodes: a removed one leaves old text behind on navigation.
+  assert.equal(following, caption)
+  assert.equal(caption.hidden, true)
+  assert.equal(f.nodes.length, 2)
+})
+
+test('a figure without a caption claims no neighbouring text', () => {
+  for (const following of [paragraph('Note', ' that the bands overlap.'), { tagName: 'H2', className: '', childNodes: [] }, null]) {
+    const f = fixture({ aov: false })
+    f.wrapper.nextElementSibling = following
+    f.context.AoV = f.runtime
+    f.timers.shift()()
+    assert.equal(f.nodes[0].tagName, 'FIGURE')
+    assert.equal('data-aov-description' in f.nodes[0].attributes, false)
+    assert.deepEqual(f.nodes[0].children.map(child => child.className), ['aov-plot-area'])
+    assert.notEqual(following?.hidden, true)
+  }
 })
 
 test('AoV sibling controls stay inside the figure without shifting page content', () => {

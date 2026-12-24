@@ -10,6 +10,15 @@ declare const AoV: { embed(id: string, spec: any, options: any): Promise<any> }
 
 let nextFigure = 0
 
+// The caption is the paragraph right after the fence if it is all italic, which
+// is how vega_figure writes one.
+function captionAfter(wrapper: HTMLElement): HTMLElement | undefined {
+  const next = wrapper.nextElementSibling as HTMLElement | null
+  const italic = next?.tagName === 'P' && next.childNodes.length === 1 &&
+    (next.childNodes[0] as HTMLElement).tagName === 'EM'
+  return italic ? next : undefined
+}
+
 function renderOne(wrapper: HTMLElement) {
   const code = wrapper.querySelector('code')
   if (!code) return
@@ -28,7 +37,7 @@ function renderOne(wrapper: HTMLElement) {
     return
   }
 
-  const host = document.createElement('div')
+  const host = document.createElement('figure')
   host.className = 'vega-figure'
   // A plot wider than the page column scrolls in AoV's frame. AoV adds controls
   // beside that frame. Keep those siblings inside one host so Vue hydration
@@ -39,6 +48,18 @@ function renderOne(wrapper: HTMLElement) {
   do { plot.id = `docsfits-figure-${++nextFigure}` } while (document.getElementById(plot.id))
   frame.appendChild(plot)
   host.appendChild(frame)
+  const caption = captionAfter(wrapper)
+  if (caption) {
+    // AoV makes this the chart's accessible name, unless the specification has a
+    // `description`. Without either, a screen reader announces only "AoV plot".
+    host.setAttribute('data-aov-description', (caption.textContent || '').trim())
+    const figcaption = document.createElement('figcaption')
+    figcaption.appendChild(caption.cloneNode(true))
+    host.appendChild(figcaption)
+    // Hidden, not removed: Vue counts the page's nodes, and with one missing it
+    // leaves this page's text behind when the reader opens another page.
+    caption.hidden = true
+  }
   wrapper.replaceWith(host)
   void AoV.embed(plot.id, spec, {
     actions: false,

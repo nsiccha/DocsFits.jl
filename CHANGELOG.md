@@ -5,6 +5,18 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.11
+
+- A figure's caption is now its `<figcaption>`, and screen readers announce the
+  chart by it. They used to say only "AoV plot". A specification's own
+  `description` still comes first. Packages get this when they install the theme
+  files again with `vitepress_theme_install`; captions look the same.
+- `lint_docs(docs, pages; figure)` checks a documentation site's Markdown
+  sources: navigation, code blocks that nothing executes, banned words, page
+  lengths, examples, links between pages, and generated files in Git. It
+  replaces the separate scripts of the documentation sites. `src/Lint.jl` needs
+  no package, so a landing check can load that file alone.
+
 ## 0.1.10
 
 - The guide loads figure scripts with AlgebraOfVega's `write_vitepress_head`
