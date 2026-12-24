@@ -401,10 +401,15 @@ window.AoV = window.AoV || {
             kind = 'encfacet'; nCols = spec._aov.nFacetCols;
             computed = Math.max(minCell, Math.floor((containerWidth - padding) / nCols) - padding);
         } else if (fit) {
-            // Row-only faceted (width lives on the inner spec), layered or
-            // single-view specs: one panel spans the container.
+            // Row-only faceted, layered or single-view specs: one panel spans
+            // the container. The width lives on the inner spec of a facet
+            // operator, else at the top level; a one-layer spec's rows are an
+            // encoding there, and its view holds the width in `child_width`,
+            // as every encoding facet's does (_widthSignalNames; snag
+            // single-layer-row-c1ef2036).
             computed = Math.max(minCell, containerWidth - padding);
-            kind = spec.spec ? 'inner' : 'top';
+            var enc = !spec.layer && spec.encoding;
+            kind = spec.spec ? 'inner' : enc && (enc.row || enc.column || enc.facet) ? 'encfacet' : 'top';
         } else {
             return unsized();
         }
@@ -1970,7 +1975,7 @@ window.AoV = window.AoV || {
     // as `datetime()` without arguments, the current time, does.
     _ROW_FUNCTIONS: ('isArray isBoolean isDate isDefined isFinite isNaN isNumber isObject isString isValid ' +
         'toBoolean toDate toNumber toString format timeFormat utcFormat timeUnitSpecifier ' +
-        'if length join indexof lastindexof slice reverse lower upper pad trim truncate replace split substring parseFloat parseInt ' +
+        'aovNumber if length join indexof lastindexof slice reverse lower upper pad trim truncate replace split substring parseFloat parseInt ' +
         'abs ceil floor round max min pow sqrt exp log clamp ' +
         'datetime utc date day hours minutes month quarter seconds milliseconds time week dayofyear year ' +
         'utcdate utcday utchours utcminutes utcmonth utcquarter utcseconds utcmilliseconds utcweek utcdayofyear utcyear').split(' '),
@@ -2408,6 +2413,10 @@ window.AoV = window.AoV || {
         if (st.view === view) return true;
         st.view = view;
         var pristine = this._cloneSpec(st.specs[view], true);
+        // Rows sent since the first render: as `_refitRows` left the plot.
+        if ((this._liveRows[id] || {})[this._topDataset(pristine)]) {
+            this._browserFits(pristine, function(l) { return !l._aovFit.data; });
+        }
         this._refreshLegendSelections(pristine);
         this._broadcastCrossSource(pristine);
         var shown = pristine;
@@ -3349,14 +3358,15 @@ window.AoV = window.AoV || {
         }
         el.dispatchEvent(new CustomEvent('aov:error', {bubbles: true, detail: {id: id, error: err}}));
     },
-    _embed: function(id, spec, opts, keepData, into) {
-        try { return this._prepareEmbed(id, spec, opts, keepData, into); }
+    // `state` (`_viewportState`): the zoom and selections the first drawing takes.
+    _embed: function(id, spec, opts, keepData, into, state) {
+        try { return this._prepareEmbed(id, spec, opts, keepData, into, state); }
         catch (err) {
             this._renderError(id, into || this._plotElement(id), this._embedTok[id], err);
             return Promise.resolve();
         }
     },
-    _prepareEmbed: function(id, spec, opts, keepData, into) {
+    _prepareEmbed: function(id, spec, opts, keepData, into, state) {
         opts = this._withDefaultActions(opts);
         var self = this;
         self._watchRemovals();
@@ -3430,7 +3440,7 @@ window.AoV = window.AoV || {
         // Held by reference so an in-place data swap (updateSpec) reaches
         // the resize/fit re-embeds this embed schedules.
         if (self._cur[id] && self._cur[id].unshare) self._cur[id].unshare();
-        var cur = self._cur[id] = {spec: origSpec, inputs: self._sharedInputs(origSpec)};
+        var cur = self._cur[id] = {spec: origSpec, inputs: self._sharedInputs(origSpec), state: state || null};
         // A linked plot that appears while its group shows a key (a fragment
         // swapped in under a hovered table row) shows it too.
         if (!sameEl) self._joinLinkState(id);
@@ -3526,10 +3536,11 @@ window.AoV = window.AoV || {
             var embedded;
             try { embedded = vegaEmbed('#' + id, s, self._withViewLog(id, self._withLiveRows(id, embedOpts, gen, s))); }
             catch (err) { settle(); throw err; }
-            if (slot && slot.state) {
+            var state = slot && slot.state || cur.state;
+            if (state) {
                 embedded = Promise.resolve(embedded).then(function(result) {
                     if (self._gens[id] !== gen || self._embedTok[id] !== tok) return result;
-                    var state = slot.state, view = result.view;
+                    var view = result.view;
                     // Replay before installing listeners. Restoring a legend
                     // after _legendZoomWatch would clear the reader's zoom.
                     return Promise.resolve().then(function() {
@@ -3555,6 +3566,7 @@ window.AoV = window.AoV || {
                 self._results[id] = result;
                 drawn = true;
                 delete cur.inputs;
+                cur.state = null;
                 if (slot) slot.state = null;
                 self._redraws[id] = again;
                 var notice = el && el.querySelector('.aov-render-error');
@@ -4415,9 +4427,12 @@ window.AoV = window.AoV || {
         // the mark on that very move. Keep explicit host rules in control.
         // The bare embed in src/to_html.jl carries the same rule.
         this._tipStyle = document.createElement('style');
-        this._tipStyle.textContent = ':where(#vg-tooltip-element.vg-tooltip){pointer-events:none}';
+        // As a popover (_raiseTip) it keeps the place and size it has without.
+        this._tipStyle.textContent = ':where(#vg-tooltip-element.vg-tooltip){pointer-events:none}' +
+            ':where(#vg-tooltip-element[popover]){margin:0;right:auto;bottom:auto;overflow:visible}';
         var head = document.head, defaults = document.getElementById('vega-tooltip-style');
         head.insertBefore(this._tipStyle, defaults ? defaults.nextSibling : head.firstChild);
+        this._watchTip();
         var self = this, frame = null;
         var check = function() {
             if (frame !== null) return;
@@ -4437,6 +4452,51 @@ window.AoV = window.AoV || {
                 if (n) mo.observe(n, {attributes: true, attributeFilter: ['class', 'data-theme', 'style']});
             });
         }
+    },
+
+    // --- The tooltip over an open dialog ---
+    // All plots share one tooltip element, which vega-tooltip appends to the
+    // page's body. A dialog opened with `showModal()`, a popover and a
+    // full-screen element are drawn in the browser's top layer, above the
+    // whole page whatever its z-index, so the tooltip of a plot inside one
+    // lay behind it. While any is open, the shown tooltip is a popover of its
+    // own: the top layer draws what entered it last on top.
+    _watchTip: function() {
+        if (typeof MutationObserver === 'undefined' || !document.body || !document.body.showPopover) return;
+        var self = this, tip = null;
+        // vega-tooltip shows and hides the tooltip by its class.
+        var shown = new MutationObserver(function() { self._raiseTip(tip); });
+        var find = function() {
+            var now = document.getElementById('vg-tooltip-element');
+            if (!now || now === tip) return;
+            shown.disconnect();
+            tip = now;
+            shown.observe(tip, {attributes: true, attributeFilter: ['class']});
+            self._raiseTip(tip);
+        };
+        new MutationObserver(find).observe(document.body, {childList: true});
+        find();
+        // A dialog closed from the keyboard takes the tooltip of its plot along.
+        document.addEventListener('close', function(event) {
+            if (!tip || !tip._aovOver || tip._aovOver.indexOf(event.target) === -1) return;
+            Array.from(tip.classList).forEach(function(c) { if (c === 'visible' || /-theme$/.test(c)) tip.classList.remove(c); });
+        }, true);
+    },
+    // `_aovOver` holds the elements the tooltip was raised over; one opened
+    // since then lies above it, so it is raised again. A hidden tooltip is no
+    // popover: a closed one has no size, by which vega-tooltip places it. One
+    // the page made a popover is the page's.
+    _raiseTip: function(tip) {
+        var was = tip._aovOver;
+        if (!was && tip.hasAttribute('popover')) return;
+        var over = !tip.isConnected || !tip.classList.contains('visible') ? [] :
+            Array.from(document.querySelectorAll(':modal, :popover-open, :fullscreen')).filter(function(e) { return e !== tip; });
+        if (was && over.length && over.every(function(e) { return was.indexOf(e) !== -1; })) return;
+        if (was) tip.removeAttribute('popover');
+        tip._aovOver = over.length ? over : null;
+        if (!over.length) return;
+        tip.setAttribute('popover', 'manual');
+        tip.showPopover();
     },
 
     // Vega-Lite compiles inside vegaEmbed with no per-embed logger, so its
@@ -4774,6 +4834,91 @@ window.AoV = window.AoV || {
         this._pending[id].push(fn);
     },
 
+    // --- smooth(), and linear() with a band (`_computed_fit_to_vl`, src/analysis_to_vl.jl) ---
+    // Line and band are drawn from rows computed in Julia. Each
+    // carries the browser's own fit as `_aovFit`: the `transform`, which
+    // writes the columns the line draws, and its source `data` (absent when
+    // that is the figure's top-level table). Draw that fit in `node`, a spec or a view of
+    // one, for every layer `stale` holds of, and drop the layer's band, which
+    // the browser cannot compute. Returns whether it changed `node`.
+    _browserFits: function(node, stale) {
+        var self = this, changed = false;
+        if (!node || typeof node !== 'object') return false;
+        ['layer', 'hconcat', 'vconcat', 'concat'].forEach(function(k) {
+            if (!Array.isArray(node[k])) return;
+            var params = [];
+            node[k] = node[k].filter(function(l) {
+                var fit = l && l._aovFit;
+                if (!fit) { changed = self._browserFits(l, stale) || changed; return true; }
+                if (!stale(l)) return true;
+                changed = true;
+                // A band stands right before its line, which takes its
+                // legend selection.
+                if (fit.band) { params = l.params || []; return false; }
+                if (params.length) l.params = params.concat(l.params || []);
+                params = [];
+                delete l._aovFit;
+                if (fit.data) l.data = fit.data; else delete l.data;
+                // The layer's other transforms read the drawn columns, except
+                // the filter that finds the computed rows in a merged table.
+                l.transform = fit.transform.concat((l.transform || []).filter(function(t) {
+                    return !self._LAYER_FILTER.test(t.filter || '');
+                }));
+                return true;
+            });
+        });
+        changed = self._browserFits(node.spec, stale) || changed;
+        // Without its last interval, a figure has no switch for them.
+        if (changed && self._intervalsOffered(node) &&
+            !self._units(node).some(function(l) { return l._aovInterval; })) delete node._aov.intervals;
+        return changed;
+    },
+    // The units (layers with a mark) of a spec or a view of one.
+    _units: function(node) {
+        var self = this;
+        if (!node || typeof node !== 'object') return [];
+        return [].concat.apply(node.mark ? [node] : [],
+            [].concat(node.layer || [], node.hconcat || [], node.vconcat || [], node.concat || [], node.spec || [])
+                .map(function(kid) { return self._units(kid); }));
+    },
+    // The units that draw a fit's line from Julia's rows.
+    _fitLines: function(spec) {
+        return this._units(spec).filter(function(l) { return l._aovFit && !l._aovFit.band; });
+    },
+    // Vega-Lite drops a table no mark reads. The source rows of such a line
+    // stay in the compiled `vg`, before the line's own: they are the figure's
+    // data in its CSV and data tables (`_drawnDatasets`).
+    _keepFitSources: function(vg, spec) {
+        var self = this;
+        this._fitLines(spec).forEach(function(l) {
+            var source = l._aovFit.data || spec.data, name = l._aovFit.data ? source.name : self._topDataset(spec);
+            var data = vg.data || [], at = data.findIndex(function(d) { return l.data && d.name === l.data.name; });
+            if (!source || at === -1 || data.some(function(d) { return d.name === name; })) return;
+            data.splice(at, 0, Object.assign({}, source, {name: name}));
+        });
+        return vg;
+    },
+    // A fit drawn from rows Julia computed does not follow new rows of
+    // dataset `name`, its source: embed plot `id` with the browser's fit of
+    // them, under the zoom and the selections the reader set. Returns whether
+    // it did.
+    _refitRows: function(id, name) {
+        var cur = this._cur[id];
+        if (!cur) return false;
+        var top = this._topDataset(cur.spec);
+        var over = function(l) {
+            var d = l._aovFit.data;
+            return d ? d.name === name : name === top;
+        };
+        var spec = this._cloneSpec(cur.spec, false);
+        if (!this._browserFits(spec, over)) return false;
+        // A re-facet's re-embed keeps the true original (remapEncoding).
+        var orig = this._mappings[id] && this._cloneSpec(this._origSpecs[id], false);
+        this._embed(id, spec, this._embedOpts[id], true, null, this._viewportState(this._results[id]));
+        if (orig) { this._browserFits(orig, over); this._origSpecs[id] = orig; }
+        return true;
+    },
+
     updateData: function(id, data, given) {
         data = this._rowsFromColumns(data);
         var self = this;
@@ -5060,14 +5205,16 @@ window.AoV = window.AoV || {
     // Record `rows` as the dataset's rows — re-embeds compile with them —
     // and apply `changeset`, the same change, to the live view. A coloured
     // ribbon whose rows bring a new colour group re-embeds instead, with
-    // that group's layers (_regroupRibbons).
+    // that group's layers (_regroupRibbons), and so does a computed fit over
+    // the dataset (_refitRows).
     // `rows` are the dataset's rows after `changeset`; a null changeset
     // replaces the dataset's rows with `rows` (`_replacement`).
     _applyRows: function(id, view, name, rows, changeset) {
         if (!changeset) rows = this._freshRows(rows);
         var live = this._liveRows[id] = this._liveRows[id] || {};
         live[name] = rows;
-        if (!this._regroupRibbons(id, name)) {
+        var refit = this._refitRows(id, name);
+        if (!this._regroupRibbons(id, name) && !refit) {
             var cur = this._cur[id];
             this._runRelayout(view.change(name,
                 changeset || this._replacement(view, name, rows, cur && cur.spec)));
@@ -5336,6 +5483,7 @@ window.AoV = window.AoV || {
                     if (key === 'facet') take(v);
                 }
                 if (inFilter) take(v);
+                if (v.loess) take([{field: v.loess}, {field: v.on}]);
                 Object.keys(v).forEach(function(k) {
                     if (k === 'values' && Array.isArray(v[k])) return;  // inline rows
                     walk(v[k], k, inFilter || k === 'filter');
@@ -5953,6 +6101,7 @@ window.AoV = window.AoV || {
                 vg = vegaLite.compile(self._keptNice(self._listedTicks(self._withIntervals(id, self._cloneSpec(spec, false)))),
                     {logger: vega.logger(vega.None)}).spec;
                 if (typeof opts.patch === 'function') vg = opts.patch(vg);
+                self._keepFitSources(vg, spec);
             } catch (e) { return false; }
             if (self._emptyLegends(vg).length) return false;
             var swappedTicks = self._swappedTicks(id, view, vg), domains = self._swappedDomains(id, view, vg);
@@ -5997,16 +6146,19 @@ window.AoV = window.AoV || {
         });
         self.whenReady(id, function() {
             self._syncCsvEntries(id);
-            delete self._dataLinks[id];
-            var sel = '[data-aov-plot-id="' + id + '"]';
-            document.querySelectorAll('.aov-data-raw-body' + sel + ', .aov-data-pretty-body' + sel)
-                .forEach(function(body) {
-                    if (body.dataset.aovRendered !== '1') return;
-                    delete body.dataset.aovRendered;
-                    var details = body.closest('details');
-                    if (details && details.open) self._lazyRenderDataView(details,
-                        body.classList.contains('aov-data-raw-body') ? 'raw' : 'pretty');
-                });
+            self._refreshTables(id);
+        });
+    },
+    // The open data tables of plot `id` anew, the closed ones when opened.
+    _refreshTables: function(id) {
+        var self = this, sel = '[data-aov-plot-id="' + id + '"]';
+        delete self._dataLinks[id];
+        document.querySelectorAll('.aov-data-raw-body' + sel + ', .aov-data-pretty-body' + sel).forEach(function(body) {
+            if (body.dataset.aovRendered !== '1') return;
+            delete body.dataset.aovRendered;
+            var details = body.closest('details');
+            if (details && details.open) self._lazyRenderDataView(details,
+                body.classList.contains('aov-data-raw-body') ? 'raw' : 'pretty');
         });
     },
 
@@ -6835,6 +6987,7 @@ window.AoV = window.AoV || {
         var self = this, patch = opts.patch;
         return Object.assign({}, opts, {patch: function(vg) {
             if (typeof patch === 'function') vg = patch(vg);
+            if (!image) self._keepFitSources(vg, spec);
             self._passiveMarks(vg);
             self._paintTiePatch(vg);
             self._singularDomainPatch(vg, self._yAir(spec, opts));
@@ -6887,6 +7040,7 @@ window.AoV = window.AoV || {
                 var empty = self._emptyLegends(vg);
                 vg.legends = (vg.legends || []).filter(function(L) { return empty.indexOf(L) === -1; });
             }
+            if (!self._isVegaSpec(spec, opts)) self._tooltipNumbersPatch(vg, self._compactWords(spec));
             // Last, so it reads the texts every patch above left.
             if (!image) self._keepTextsPatch(id, vg);
             return vg;
@@ -7611,6 +7765,7 @@ window.AoV = window.AoV || {
         if (theme && !(s.config && s.config.legend && s.config.legend.symbolBaseFillColor !== undefined)) {
             this._stripHostLegendBaseFill(vg, theme.legend.symbolBaseFillColor);
         }
+        this._tooltipNumbersPatch(vg, this._compactWords(spec));
         var own = (spec._aov && spec._aov.cells && spec._aov.cells.own) || [];
         if (plan) (vg.scales || []).forEach(function(sc) {
             var d = plan.domains[sc.name];
@@ -10035,20 +10190,22 @@ window.AoV = window.AoV || {
             max > 0 && isFinite(max) ? Math.floor(Math.log(max) / Math.LN10 + 1e-12) - 2 : -2;
         var sep = s.lo < 0 || s.hi < 0 ? ' – ' : '–';
         var unit = this._compactUnit(vals, e, words), self = this;
-        var f, a = '', b = '';
+        // Whole counts (`s.counts`, a predictive histogram's) drop the zeros the
+        // place would give them.
+        var f, a = '', b = '', kind = s.counts ? '~f' : 'f';
         if (!sets) {
             var scale = Math.pow(10, unit ? unit.power : 0);
             if (unit) { a = unit.before; b = unit.after; }
             f = function(v) { return self._shortText(fmt, v / scale); };
         } else if (unit) {
-            var inUnit = fmt(',.' + Math.max(0, unit.power - e) + 'f');
+            var inUnit = fmt(',.' + Math.max(0, unit.power - e) + kind);
             a = unit.before; b = unit.after;
             f = function(v) {
                 var n = e > 0 ? Math.round(Math.abs(v) / Math.pow(10, e)) : Math.round(Math.abs(v) * Math.pow(10, -e));
                 return inUnit((v < 0 ? -1 : 1) * n * Math.pow(10, e - unit.power));
             };
         } else {
-            var place = Math.pow(10, e), fixed = fmt(',.' + Math.min(10, Math.max(0, -e)) + 'f');
+            var place = Math.pow(10, e), fixed = fmt(',.' + Math.min(10, Math.max(0, -e)) + kind);
             f = function(v) { return fixed(e > 0 ? (v < 0 ? -1 : 1) * Math.round(Math.abs(v) / place) * place : v); };
         }
         var range = f(s.lo) + sep + a + f(s.hi) + b;
@@ -10059,16 +10216,19 @@ window.AoV = window.AoV || {
     // or digit set. toExponential also handles subnormals and rounding carries.
     _readoutNumber: function(fmt, v) {
         var a = Math.abs(v);
-        if (a > 0 && a < 1e-4) {
-            var parts = Number(v).toExponential(3).split('e-');
-            if (parts[1] !== '4') return fmt('.3~f')(+parts[0]) + '·10⁻' +
-                parts[1].replace(/\d/g, function(d) { return '⁰¹²³⁴⁵⁶⁷⁸⁹'[d]; });
-        }
-        return fmt('.4~r')(v);
+        return (a > 0 && a < 1e-4 && this._powerText(fmt, v, 4)) || fmt('.4~r')(v);
     },
+    // `v` at `p` significant digits as a power of ten, `3,81·10⁻⁵`; null for
+    // one that rounds up to 10⁻⁴, which is written in full.
+    /* standalone */ _powerText: function(fmt, v, p) {
+        var m = /^(.+)e([+-])(\d+)$/.exec(Number(v).toExponential(p - 1));
+        if (m[2] === '-' && m[3] === '4') return null;
+        return fmt('.' + (p - 1) + '~f')(+m[1]) + '·10' + (m[2] === '-' ? '⁻' : '') +
+            m[3].replace(/\d/g, function(d) { return '⁰¹²³⁴⁵⁶⁷⁸⁹'[d]; });
+    } /* end standalone */,
     // A number without an interval (`_readoutText`): `estimate` for one
     // whose band has no bounds here.
-    _loneText: function(fmt, v, estimate, words) {
+    /* standalone */ _loneText: function(fmt, v, estimate, words) {
         var a = Math.abs(v);
         if (!(a > 0 && isFinite(a))) return fmt(',.4~r')(v);
         if (!estimate && a < 1) return this._readoutNumber(fmt, v);
@@ -10080,7 +10240,7 @@ window.AoV = window.AoV || {
         var n = e > 0 ? Math.round(a / Math.pow(10, e)) : Math.round(a * Math.pow(10, -e));
         var digits = Math.max(0, unit.power - e);
         return unit.before + fmt(',.' + digits + (estimate ? 'f' : '~f'))((v < 0 ? -1 : 1) * n * Math.pow(10, e - unit.power)) + unit.after;
-    },
+    } /* end standalone */,
     // A number at three significant digits that never cut a whole unit, as
     // HTMXObjects writes one whose precision nothing states (`12.3`, `1,235`).
     // `r` rounds the binary value: the factor makes a decimal half such as
@@ -10107,7 +10267,7 @@ window.AoV = window.AoV || {
     // up and below 10^15; null (in full) below, without words, or past a
     // trillion's range. LOCKSTEP: `_estimate_size_expr` / `_estimate_unit_expr`
     // in src/analysis_to_vl.jl.
-    _compactUnit: function(vals, e, words) {
+    /* standalone */ _compactUnit: function(vals, e, words) {
         if (!words) return null;
         var a = Math.max.apply(null, vals.map(Math.abs));
         var s = e > 0 ? Math.round(a / Math.pow(10, e)) * Math.pow(10, e) : Math.round(a * Math.pow(10, -e)) / Math.pow(10, -e);
@@ -10117,7 +10277,7 @@ window.AoV = window.AoV || {
         if (!power) return null;
         var t = String(words[{3: 'thousand', 6: 'million', 9: 'billion', 12: 'trillion'}[power]]).split('{number}');
         return t.length === 2 ? {power: power, before: t[0], after: t[1]} : null;
-    },
+    } /* end standalone */,
     // The words a plot's large numbers are written in: its locale's
     // `compact` (`locale_config` sets it); English without a locale, as
     // Vega's own en-US; none (every number in full) for a number locale
@@ -10351,7 +10511,8 @@ window.AoV = window.AoV || {
     // `untagged` is for marks that read all of it. A dataset no mark reads is
     // not there, such as the geometry a layer looks up by key. Vega scopes its
     // dataset names by group, so a facet's cells can reuse an outer `data_0`:
-    // each name resolves to its root where it is defined.
+    // each name resolves to its root where it is defined. A fit drawn
+    // from Julia's rows draws its source rows too, which its marks do not read.
     _drawnDatasets: function(id) {
         var result = this._results[id], vg = result && result.vgSpec;
         if (!vg) return null;
@@ -10393,6 +10554,18 @@ window.AoV = window.AoV || {
                 }
             });
         })(vg, {});
+        var spec = (this._cur[id] || {}).spec;
+        this._fitLines(spec).forEach(function(l) {
+            var fit = l._aovFit, name = fit.data ? fit.data.name : self._topDataset(spec), tag;
+            fit.transform.forEach(function(t) {
+                var m = self._LAYER_FILTER.exec(t.filter || '');
+                if (m) tag = m[1];
+            });
+            if (self._isContextStyle(l.mark.style)) return;
+            var d = drawn[name] = drawn[name] || {name: name, tags: {}, untagged: false, shownTags: {}, shown: false};
+            if (tag === undefined) d.untagged = d.shown = true;
+            else d.tags[tag] = d.shownTags[tag] = true;
+        });
         return (vg.data || []).filter(function(d) { return !d.source && drawn[d.name]; })
             .map(function(d) { return drawn[d.name]; });
     },
@@ -10430,11 +10603,12 @@ window.AoV = window.AoV || {
         if (!groups.length) groups = all.filter(nonEmpty);
         if (!groups.length) return [{label: null, rows: [], sources: []}];
         return groups.map(function(g) {
-            if (g.label !== null || groups.length < 2) return {label: g.label, rows: g.rows, sources: g.sources};
-            var position = '_s' + g.place;
-            return self._givenTableName(g.dataset) ?
-                {label: g.dataset, position: position, rows: g.rows, sources: g.sources} :
-                {label: position, rows: g.rows, sources: g.sources};
+            var position = '_s' + g.place, given = self._givenTableName(g.dataset);
+            // Every name a page can call the table by (`_columnChoice`).
+            var names = g.label !== null ? [g.label] : given ? [g.dataset, position] : [position];
+            if (g.label !== null || groups.length < 2) return {label: g.label, names: names, rows: g.rows, sources: g.sources};
+            return given ? {label: g.dataset, position: position, names: names, rows: g.rows, sources: g.sources} :
+                {label: position, names: names, rows: g.rows, sources: g.sources};
         });
     },
 
@@ -11038,7 +11212,7 @@ window.AoV = window.AoV || {
     // (`plot_texts`, src/plot_texts.jl); without that attribute they are
     // English. LOCKSTEP: `_TEXTS_EN` is the English set of
     // `_RUNTIME_TEXT_NAMES` in src/plot_texts.jl; test/plot_texts.jl pins them.
-    _TEXTS_EN: {"render_error": "Plot could not be rendered", "no_data": "(no data available)", "no_summary": "(no summary data available)", "median": "Median", "mean": "Mean", "interval": "{point} [{width} credible interval]", "value": "value", "untitled": "AoV plot", "lang": "en", "play": "Play", "pause": "Pause", "ribbons": "Ribbons", "intervals": "Intervals", "ribbon_view": "Drawing", "overlap": "Bands overlap {score} of the y range", "overlap_auto": "Bands overlap {score} of the y range; intervals above {threshold}", "show_intervals": "Show intervals", "scrollable": "Scrollable plot", "scrollable_table": "Scrollable table", "reset_zoom": "Reset zoom", "select_hint": "Click an item to show it here", "no_server": "In the live app, a selection in this plot updates the page from its server. This page has no server: a selection here changes only the plot.", "table_rows": "Rows {from}–{to} of {total}", "table_pages": "Table pages", "previous_page": "Previous", "next_page": "Next", "table_page": "Page {page}", "table_sorts_all": "A click on a column heading sorts all {total} rows.", "table_csv": "{csv} holds every row.", "readout_keys": "The left and right arrow keys read out the values"},
+    _TEXTS_EN: {"render_error": "Plot could not be rendered", "no_data": "(no data available)", "no_summary": "(no summary data available)", "median": "Median", "mean": "Mean", "interval": "{point} ({width} credible interval)", "lower": "{width} lower", "upper": "{width} upper", "value": "value", "untitled": "AoV plot", "lang": "en", "play": "Play", "pause": "Pause", "ribbons": "Ribbons", "intervals": "Intervals", "ribbon_view": "Drawing", "overlap": "Bands overlap {score} of the y range", "overlap_auto": "Bands overlap {score} of the y range; intervals above {threshold}", "show_intervals": "Show intervals", "scrollable": "Scrollable plot", "scrollable_table": "Scrollable table", "reset_zoom": "Reset zoom", "select_hint": "Click an item to show it here", "no_server": "In the live app, a selection in this plot updates the page from its server. This page has no server: a selection here changes only the plot.", "table_rows": "Rows {from}–{to} of {total}", "table_pages": "Table pages", "previous_page": "Previous", "next_page": "Next", "table_page": "Page {page}", "table_sorts_all": "A click on a column heading sorts all {total} rows.", "table_csv": "{csv} holds every row.", "readout_keys": "The left and right arrow keys read out the values"},
     _texts: function(el) {
         var host = el && el.closest ? el.closest('[data-aov-texts]') : null;
         var texts = host ? JSON.parse(host.dataset.aovTexts) : {};
@@ -11051,24 +11225,422 @@ window.AoV = window.AoV || {
         };
     },
 
+    // --- A data table reads like its figure ---
+    // "Show data" and "Show summary" head a column with the label the figure
+    // gives it, and write numbers in the figure's locale, rounded for reading
+    // (snag show-data-tables-17203faa, design decision `0pu1l34`). The exact
+    // value stays in the cell, for sorting, and in ⬇ CSV, which keeps the
+    // data's column names. All of it is read off the spec the plot is drawn
+    // from, so a channel pick and `update_spec` change the tables too.
+
+    // What the tables of plot `id` need of its figure.
+    _tableFigure: function(id) {
+        var view = this.views[id], cur = this._cur[id], spec = (cur && cur.spec) || this._origSpecs[id];
+        var loc = view && view.locale ? view.locale() : null, made = {};
+        return {view: view, loc: loc, facts: this._columnFacts(spec), meta: (spec && spec._aovSummary) || {},
+            words: this._compactWords(spec),
+            fmt: function(f) {
+                return made[f] || (made[f] = loc && loc.format ? loc.format(f) : function(v) { return String(v); });
+            }};
+    },
+
+    // The columns AoV computes for a summary of raw draws.
+    _COMPUTED_COLUMN: /^(?:__point__|__median__|(lo|hi)_(\d+(?:_\d+)?)_)$/,
+
+    // What a Vega-Lite spec says about its data's columns, by column name:
+    // `titles` (the label of a channel that shows the column), `tips` (its row
+    // in a tooltip), `axes` (the title of that channel's axis, legend or
+    // header), `types` (the channel types it has), `orders` (the order of its
+    // values, `_statedOrder`, an axis' before another channel's) and `drawn` (the
+    // columns a channel, a facet, a tooltip or a panel's axis title shows, also
+    // through a computed column). `value` is the label of a summary's estimate, which
+    // an interval mark carries on its lower bound: such a channel, paired with
+    // an unlabelled `x2`/`y2`, names the interval and not the bound's column.
+    // LOCKSTEP: `_column_facts` (src/plot_summary_table.jl).
+    _columnFacts: function(spec) {
+        var self = this, map = function() { return Object.create(null); };
+        var facts = {titles: map(), tips: map(), axes: map(), types: map(), orders: map(), drawn: map(), value: null};
+        var axisOrders = map();
+        var lower = map(), transforms = [];
+        (((spec || {})._aovSummary || {}).bands || []).forEach(function(b) { lower[b[0]] = 1; });
+        var words = function(t) {
+            if (Array.isArray(t)) t = t.join(' ');
+            return typeof t === 'string' && t.trim() ? t : null;
+        };
+        var note = function(into, name, t) {
+            t = words(t);
+            if (t !== null && t !== name && into[name] === undefined) into[name] = t;
+        };
+        var channel = function(enc, ch, def) {
+            if (!def || typeof def !== 'object') return;
+            [].concat(def.condition || []).forEach(function(c) { channel({}, ch, c); });
+            if (typeof def.field !== 'string') return;
+            var name = self._fieldName(def.field), pair = enc[ch + '2'];
+            facts.drawn[name] = 1;
+            if (def.type) (facts.types[name] || (facts.types[name] = {}))[def.type] = 1;
+            // An aggregate's label names the statistic, not the column.
+            if (def.aggregate) return;
+            var order = self._statedOrder(def), orders = ch === 'x' || ch === 'y' ? axisOrders : facts.orders;
+            if (order && !orders[name]) orders[name] = order;
+            if (pair && typeof pair.field === 'string' && words(pair.title) === null) {
+                var bound = lower[name] || self._COMPUTED_COLUMN.test(name);
+                if (bound && facts.value === null) facts.value = words(def.title);
+                return;
+            }
+            note(facts.titles, name, def.title);
+            ['axis', 'legend', 'header'].forEach(function(k) { if (def[k]) note(facts.axes, name, def[k].title); });
+        };
+        (function visit(view) {
+            if (!view || typeof view !== 'object') return;
+            var facet = view.facet, enc = view.encoding || {};
+            if (facet && typeof facet.field === 'string') channel({}, 'facet', facet);
+            else if (facet) Object.keys(facet).sort().forEach(function(k) { channel({}, k, facet[k]); });
+            Object.keys(enc).sort().forEach(function(ch) {
+                if (ch !== 'tooltip') { channel(enc, ch, enc[ch]); return; }
+                [].concat(enc[ch] || []).forEach(function(t) {
+                    if (!t || typeof t.field !== 'string') return;
+                    var name = self._fieldName(t.field);
+                    facts.drawn[name] = 1;
+                    if (!t.aggregate) note(facts.tips, name, t.title);
+                });
+            });
+            if (Array.isArray(view.transform)) transforms = transforms.concat(view.transform);
+            ['layer', 'spec', 'hconcat', 'vconcat', 'concat'].forEach(function(k) { [].concat(view[k] || []).forEach(visit); });
+        })(spec);
+        // Panels with a y scale each are a sequence of views (`_panel_order`, src/to_vegalite.jl).
+        var panelOrder = ((spec || {})._aov || {}).panelOrder || {};
+        Object.keys(panelOrder).forEach(function(n) { if (!facts.orders[n]) facts.orders[n] = {list: panelOrder[n]}; });
+        Object.assign(facts.orders, axisOrders);
+        var panels = ((spec || {})._aov || {}).panelLabels || {};
+        Object.keys(panels).forEach(function(ch) { if (panels[ch].field) facts.drawn[panels[ch].field] = 1; });
+        // A drawn column a transform computes shows the columns it reads.
+        var parts = transforms.map(function(t) { return self._transformColumns(t); });
+        for (var more = true; more;) {
+            more = false;
+            parts.forEach(function(p) {
+                if (!p.as.some(function(n) { return facts.drawn[n]; })) return;
+                p.reads.forEach(function(n) { if (!facts.drawn[n]) { facts.drawn[n] = 1; more = true; } });
+            });
+        }
+        return facts;
+    },
+    // The order a categorical channel states for its column, as Vega-Lite reads
+    // it, or null when it is drawn ascending: {list} (a scale's values, which come
+    // before `sort`, or a `sort` list), {own: true} (`"sort": null`, the rows' own
+    // order), {descending: true}, or that and {field, op} for a measure.
+    // LOCKSTEP: `_stated_order` (src/plot_summary_table.jl).
+    _statedOrder: function(def) {
+        if (def.type === 'quantitative' || def.type === 'temporal') return null;
+        var domain = def.scale && def.scale.domain, sort = def.sort;
+        if (Array.isArray(domain)) return {list: domain};
+        if (sort === null) return {own: true};
+        if (Array.isArray(sort)) return {list: sort};
+        if (sort === 'descending') return {descending: true};
+        var op = sort && typeof sort.field === 'string' ? sort.op || 'min' : null;
+        return ['min', 'max', 'sum', 'mean', 'average', 'median'].indexOf(op) === -1 ? null :
+            {field: this._fieldName(sort.field), op: op, descending: sort.order === 'descending'};
+    },
+    // The place of each of `rows` in such an order of column `c`. Values the order
+    // does not list follow those it does, in the rows' order, as in the chart.
+    // LOCKSTEP: `_summary_places` (src/plot_summary_table.jl).
+    _statedPlaces: function(order, rows, c) {
+        var self = this, key = JSON.stringify, sign = order.descending ? -1 : 1, seen = new Map();
+        rows.forEach(function(r) {
+            var v = r[c], m = order.field && r[order.field];
+            if (v === null || v === undefined) return;
+            if (!seen.has(key(v))) seen.set(key(v), {value: v, ms: []});
+            if (typeof m === 'number' && isFinite(m)) seen.get(key(v)).ms.push(m);
+        });
+        var present = Array.from(seen.values()), listed = present.slice();
+        var value = function(f) { return f.value; };
+        if (order.field) {
+            listed = listed.filter(function(f) { return f.ms.length; });
+            listed.forEach(function(f) { f.by = self._measure(order.op, f.ms); });
+            listed.sort(function(a, b) { return sign * (a.by - b.by); });
+        } else if (order.descending) listed.sort(function(a, b) { return -self._compareKeys(a.value, b.value); });
+        var place = new Map();
+        (order.list || listed.map(value)).concat(present.map(value)).forEach(function(v) {
+            if (!place.has(key(v))) place.set(key(v), place.size);
+        });
+        return rows.map(function(r) { return place.get(key(r[c])); });
+    },
+    _measure: function(op, xs) {
+        if (op === 'min' || op === 'max') return xs.reduce(function(a, b) { return Math[op](a, b); });
+        if (op === 'median') {
+            var s = xs.slice().sort(function(a, b) { return a - b; }), h = s.length >> 1;
+            return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2;
+        }
+        var sum = xs.reduce(function(a, b) { return a + b; });
+        return op === 'sum' ? sum : sum / xs.length;
+    },
+    // Two keys of a summary: numbers by value, anything else by its text.
+    // LOCKSTEP: `_summary_compare` (src/plot_summary_table.jl).
+    _compareKeys: function(x, y) {
+        if (typeof x !== 'number' || typeof y !== 'number') { x = String(x); y = String(y); }
+        return x === y ? 0 : x < y ? -1 : 1;
+    },
+    // The columns a transform writes (`as`) and those it reads: its `field`s
+    // and the `datum` columns of its expressions.
+    _transformColumns: function(t) {
+        var self = this, out = {as: [], reads: []};
+        (function walk(x, key) {
+            if (Array.isArray(x)) { x.forEach(function(e) { walk(e, key); }); return; }
+            if (x && typeof x === 'object') { Object.keys(x).forEach(function(k) { walk(x[k], k); }); return; }
+            if (typeof x !== 'string') return;
+            if (key === 'as') out.as.push(x);
+            else if (key === 'field') out.reads.push(self._fieldName(x));
+            else x.replace(/\bdatum(?:\.([A-Za-z_$][\w$]*)|\["((?:[^"\\]|\\.)*)"\]|\['((?:[^'\\]|\\.)*)'\])/g, function(m, dot, dq, sq) {
+                out.reads.push(dot !== undefined ? dot : (dq !== undefined ? dq : sq).replace(/\\(.)/g, '$1'));
+            });
+        })(t, null);
+        return out;
+    },
+
+    // The headings of a table's columns, each {name, given, title, tip, axis}:
+    // the label the page gave it (`table_columns`), else the figure's, the
+    // tooltip's or the axis', else its name. Two columns that would read alike
+    // take their tooltip's label, then their name: `Miete (alt)`, `Miete (neu)`.
+    // LOCKSTEP: `_distinct_headings` (src/plot_summary_table.jl).
+    _distinctHeadings: function(cols) {
+        var heads = cols.map(function(c) { return c.given || c.title || c.tip || c.axis || c.name; });
+        [function(c, h) { return c.tip || h; },
+         function(c, h) { return h === c.name ? h : h + ' (' + c.name + ')'; }].forEach(function(other) {
+            var n = new Map();
+            heads.forEach(function(h) { n.set(h, (n.get(h) || 0) + 1); });
+            heads = heads.map(function(h, i) { return cols[i].given || n.get(h) < 2 ? h : other(cols[i], h); });
+        });
+        return heads;
+    },
+    // The heading of each raw column, `cols` as `_chosenColumns` gives them.
+    // The columns AoV computed read "Median", "95% lower", "95% upper".
+    _rawHeadings: function(fig, cols, text) {
+        var self = this, facts = fig.facts;
+        return this._distinctHeadings(cols.map(function(c) {
+            var m = self._COMPUTED_COLUMN.exec(c.name);
+            var own = !m ? null : !m[1] ? text(c.name === '__point__' && fig.meta.point === 'mean' ? 'mean' : 'median') :
+                text(m[1] === 'lo' ? 'lower' : 'upper', {width: Math.round(parseFloat(m[2].replace('_', '.')) * 100) + '%'});
+            var title = own || facts.titles[c.name] || (c.name === fig.meta.point_col ? facts.value : null);
+            return {name: c.name, given: c.given, title: title, tip: facts.tips[c.name], axis: facts.axes[c.name]};
+        }));
+    },
+
+    // The columns a page lists for table `g` (`with_plot_caption(…;
+    // table_columns)`), as [[name, label or null], …]: `columns` itself, or its
+    // entry under one of the table's names. null without a list.
+    _columnChoice: function(columns, g) {
+        if (!columns || Array.isArray(columns)) return columns || null;
+        var name = (g.names || [g.label]).filter(function(n) { return n !== null && columns[n]; })[0];
+        return name === undefined ? null : columns[name];
+    },
+    // Those of `choice` the table has, as [{name, given}], in the list's order.
+    // `value`, the name of the column AoV summarised, stands for the columns it
+    // computed from it. null when the table has none of them: a figure of
+    // several tables can take one list, and a table it does not mention keeps
+    // its own columns.
+    _chosenColumns: function(choice, names, value) {
+        if (!choice) return null;
+        var self = this, out = [], seen = Object.create(null);
+        var add = function(name, given) { if (!seen[name]) { seen[name] = 1; out.push({name: name, given: given || null}); } };
+        choice.forEach(function(c) {
+            if (names.indexOf(c[0]) !== -1) add(c[0], c[1]);
+            else if (c[0] === value) names.forEach(function(n) { if (self._COMPUTED_COLUMN.test(n)) add(n); });
+        });
+        return out.length ? out : null;
+    },
+    // A listed name that no table of the figure has is said once in the
+    // console. Julia refuses it where it holds the rows (`_check_table_columns`,
+    // ext/AlgebraOfVegaHTMXObjectsExt.jl); this covers rows it never saw.
+    _columnWarnings: {},
+    _warnColumns: function(id, columns, groups, fig) {
+        var self = this, names = [], tables = [];
+        if (!columns) return;
+        groups.forEach(function(g) { names = names.concat(self._rowColumns(g.rows)); tables = tables.concat(g.names || []); });
+        if (!names.length) return;
+        var warn = function(what) {
+            var key = id + ': ' + what;
+            if (!self._columnWarnings[key]) { self._columnWarnings[key] = 1; console.warn('AoV: `table_columns` of ' + key); }
+        };
+        var lists = Array.isArray(columns) ? [columns] : Object.keys(columns).map(function(k) {
+            if (tables.length && tables.indexOf(k) === -1) warn('the figure has no table "' + k + '"');
+            return columns[k];
+        });
+        lists.forEach(function(l) {
+            l.forEach(function(c) {
+                if (names.indexOf(c[0]) === -1 && c[0] !== fig.meta.value_label) warn('no table has a column "' + c[0] + '"');
+            });
+        });
+    },
+
+    // How the cells of a table read: `heads`, one per column; `text(row,
+    // column)`, what the cell shows; `value(row, column)`, the exact value it
+    // is sorted by. A summary's estimate column (`own.estimate`) shows the
+    // text its rows hold and sorts by the estimate, `own.of(row)`; `own.exact`
+    // holds the texts of its numeric keys (`_distinctNumbers`).
+    _tableLook: function(fig, heads, own) {
+        var self = this;
+        own = own || {exact: {}};
+        return {
+            heads: heads,
+            estimate: own.estimate,
+            text: function(r, c) {
+                var v = r[c];
+                if (c === own.estimate) return v;
+                var t = typeof v === 'number' && own.exact[c] && own.exact[c].get(v);
+                return t || self._tableText(fig, c, v);
+            },
+            value: function(r, c) {
+                var v = c === own.estimate ? own.of(r) : r[c];
+                return v instanceof Date ? +v : v;
+            }
+        };
+    },
+    _tableText: function(fig, name, v) {
+        if (v === null || v === undefined) return '';
+        var types = fig.facts.types[name] || {};
+        if (v instanceof Date || (typeof v === 'number' && types.temporal)) {
+            return isFinite(+v) ? this._readoutTimeText(fig.loc, +v, +v % 864e5 === 0) : '';
+        }
+        return typeof v === 'number' && isFinite(v) ? this._tableNumber(fig.fmt, v, 4, this._isCode(types)) : String(v);
+    },
+    // Whether a column's numbers name things (a category axis, a colour per
+    // region code) rather than measure them.
+    _isCode: function(types) { return !!(types.nominal || types.ordinal) && !types.quantitative; },
+    // A number in a table: at `p` significant digits that never cut a whole
+    // unit, a plain value as the readout writes it (`_readoutNumber`), grouped
+    // from 10,000 on, so that a year reads `2015`: `8,211`, `1.234.567`. A code
+    // is not grouped.
+    /* standalone */ _tableNumber: function(fmt, v, p, code) {
+        var a = Math.abs(v), power = a >= 1e16 || (a > 0 && a < 1e-4) ? this._powerText(fmt, v, p) : null;
+        if (power) return power;
+        var whole = a < 1 ? 0 : Math.floor(Math.log(a) / Math.LN10 + 1e-12) + 1;
+        return fmt((a >= 9999.5 && !code ? ',' : '') + '.' + Math.max(p, whole) + '~r')(v);
+    } /* end standalone */,
+    // A number of a tooltip row no one gave a `format`, as the readout and the
+    // tables under a figure write a plain value (decision `0n8bisj`): a whole
+    // number exactly, any other at four significant digits, from 10,000 on in
+    // its unit (`22.43k`). Grouped from 10,000 on, so that a year reads `2015`.
+    // What is no number reads as Vega's `format` writes it.
+    /* standalone */ _tooltipNumber: function(loc, v, words) {
+        if (v === null) return 'null';
+        var fmt = function(spec) { return loc.format(spec); };
+        var x = typeof v === 'string' && v.trim() !== '' ? +v : v;
+        if (typeof x !== 'number' || !isFinite(x)) return fmt('')(v);
+        var a = Math.abs(x);
+        return a >= 9999.5 && a < 1e15 && !Number.isInteger(x) ? this._loneText(fmt, x, false, words) :
+            this._tableNumber(fmt, x, 4, false);
+    } /* end standalone */,
+    // The compile patch that writes them: Vega-Lite formats a quantitative
+    // tooltip row without a format as `format(datum["y"], "")`, up to twelve
+    // significant digits (`68.8924938596`), and the mark's description for
+    // screen readers alike. No d3 format states the rule above, so each such
+    // call becomes `aovNumber(datum["y"], words)`. A row's own `format`, and
+    // `config.tooltipFormat` or `config.numberFormat`, are not empty and stay.
+    // So do the edges of a bin, `format(…, "") + " – " + format(…, "")`: they
+    // are exact, and rounding could make two of them read alike.
+    /* standalone */ _tooltipNumbersPatch: function(vg, words) {
+        if (typeof vega === 'undefined' || !vega.expressionFunction) return vg;
+        var self = this, tail = ', ' + JSON.stringify(words || null) + ')', dash = '" \u2013 "';
+        if (!vega.expressionFunction('aovNumber')) {
+            vega.expressionFunction('aovNumber', function(v, w) { return self._tooltipNumber(this.context.dataflow.locale(), v, w); });
+        }
+        // Copies the expression, whole string literals at a time, and rewrites
+        // each `format(…, "")` as its parenthesis closes.
+        var rounded = function(text) {
+            var out = '', open = [], comma = -1, m;
+            for (var i = 0; i < text.length; i++) {
+                var c = text[i];
+                if (c === '"' || c === "'") {
+                    m = (c === '"' ? /^"(?:[^"\\]|\\.)*"/ : /^'(?:[^'\\]|\\.)*'/).exec(text.slice(i));
+                    if (!m) return text;
+                    out += m[0];
+                    i += m[0].length - 1;
+                    continue;
+                }
+                if (c === '(') open.push(/(^|[^\w$.])format$/.test(out.slice(-7)) ? out.length : -1);
+                if (c === ',') comma = out.length;
+                if (c === ')') {
+                    var at = open.pop();
+                    if (at >= 0 && comma > at && out.slice(comma + 1).trim() === '""') {
+                        var before = out.slice(0, at - 6);
+                        var edge = /\+\s*$/.test(before) && before.replace(/\s*\+\s*$/, '').slice(-dash.length) === dash ||
+                            text.slice(i + 1).replace(/^\s*\+\s*/, '').indexOf(dash) === 0;
+                        if (!edge) { out = before + 'aovNumber(' + out.slice(at + 1, comma) + tail; continue; }
+                    }
+                }
+                out += c;
+            }
+            return out;
+        };
+        (function walk(group) {
+            (group.marks || []).forEach(function(m) {
+                Object.keys(m.encode || {}).forEach(function(set) {
+                    ['tooltip', 'description'].forEach(function(channel) {
+                        [].concat(m.encode[set][channel] || []).forEach(function(rule) {
+                            if (typeof rule.signal === 'string') rule.signal = rounded(rule.signal);
+                        });
+                    });
+                });
+                walk(m);
+            });
+        })(vg);
+        return vg;
+    } /* end standalone */,
+    // The texts of a summary's numeric key column, value → text: four
+    // significant digits, and as many more as it takes where two different
+    // keys would read alike.
+    _distinctNumbers: function(fmt, values, code) {
+        var self = this, texts = new Map();
+        var left = Array.from(new Set(values.filter(function(v) { return typeof v === 'number' && isFinite(v); })));
+        for (var p = 4; left.length && p <= 17; p++) {
+            var alike = new Map();
+            left.forEach(function(v) {
+                var t = self._tableNumber(fmt, v, p, code);
+                texts.set(v, t);
+                if (!alike.has(t)) alike.set(t, []);
+                alike.get(t).push(v);
+            });
+            left = [];
+            alike.forEach(function(vs) { if (vs.length > 1) left = left.concat(vs); });
+        }
+        return texts;
+    },
+
+    // A table's heading, above it: `_groupHeading`. A figure's only table
+    // needs none, so a merged dataset's own `_s1` is not shown there.
+    _addTableHeading: function(container, groups, g, labels) {
+        var own = groups.length === 1 && /^_s\d+$/.test(g.label || '') && !labels[g.label];
+        if (g.label === null || own) return;
+        var h = document.createElement('h6');
+        h.textContent = this._groupHeading(g, labels);
+        h.style.margin = '0.5rem 0 0.25rem';
+        container.appendChild(h);
+    },
+    // The rows of one dataset of `_plotGroups` as a table: every column in the
+    // rows' order, or those the page lists.
+    _rawTable: function(id, g, fig, columns, host, text) {
+        var names = this._rowColumns(g.rows);
+        var cols = this._chosenColumns(this._columnChoice(columns, g), names, fig.meta.value_label) ||
+            names.map(function(n) { return {name: n, given: null}; });
+        return this._buildSortableTable(g.rows, cols.map(function(c) { return c.name; }), host,
+            this._tableLink(id, g.rows, g.sources), this._tableLook(fig, this._rawHeadings(fig, cols, text)));
+    },
+
     // Public: render the plot's data as sortable HTML table(s) into `container`.
-    // Builds lazily — call from the <details> "toggle" event.
-    showPlotData: function(id, container, labels) {
+    // Builds lazily — call from the <details> "toggle" event. `labels` heads
+    // the datasets of a figure with several; `columns` chooses and labels the
+    // columns (`_columnChoice`).
+    showPlotData: function(id, container, labels, columns) {
         labels = labels || {};
         if (container.dataset.aovRendered === '1') return;
         var groups = this._plotGroups(id);
         if (!groups) { container.textContent = this._texts(container)('no_data'); container.dataset.aovRendered = '1'; return; }
         container.innerHTML = '';
-        var self = this;
+        var self = this, fig = this._tableFigure(id), text = this._texts(container);
         groups.forEach(function(g) {
-            if (g.label !== null) {
-                var h = document.createElement('h6');
-                h.textContent = self._groupHeading(g, labels);
-                h.style.margin = '0.5rem 0 0.25rem';
-                container.appendChild(h);
-            }
-            container.appendChild(self._buildSortableTable(g.rows, null, container, self._tableLink(id, g.rows, g.sources)));
+            self._addTableHeading(container, groups, g, labels);
+            container.appendChild(self._rawTable(id, g, fig, columns, container, text));
         });
+        this._warnColumns(id, columns, groups, fig);
         this._frameTables(container);
         container.dataset.aovRendered = '1';
     },
@@ -11128,8 +11700,9 @@ window.AoV = window.AoV || {
     // ⬇ CSV lists them. `host` is the element the table goes into, for the words
     // of a paged table's pager (`_texts`); without it they are English. `link`
     // ({group, keys}, _tableLink) joins the table to a link group: a row's key
-    // is `keys.get(row)`.
-    _buildSortableTable: function(rows, cols, host, link) {
+    // is `keys.get(row)`. `look` (_tableLook) says how the headings and cells
+    // read; without it they are the column names and the values.
+    _buildSortableTable: function(rows, cols, host, link, look) {
         var table = document.createElement('table');
         table.className = 'striped';
         table.setAttribute('role', 'grid');
@@ -11140,20 +11713,20 @@ window.AoV = window.AoV || {
         if (!cols) cols = this._rowColumns(rows);
         var keys = link ? link.keys : null;
         if (link) table.dataset.htmxoLink = link.group;
-        if (rows.length > this._TABLE_PAGE) return this._pagedTable(table, rows, cols, host, keys);
+        if (rows.length > this._TABLE_PAGE) return this._pagedTable(table, rows, cols, host, keys, look);
         table.appendChild(this._tableHead(cols, function(i, th) {
             if (typeof window.sortTable === 'function') window.sortTable(i, th);
-        }));
-        table.appendChild(this._tableBody(rows, cols, keys));
+        }, look));
+        table.appendChild(this._tableBody(rows, cols, keys, look));
         this._linkShown(table);
         return table;
     },
-    _tableHead: function(cols, sort) {
+    _tableHead: function(cols, sort, look) {
         var thead = document.createElement('thead');
         var trh = document.createElement('tr');
         cols.forEach(function(c, i) {
             var th = document.createElement('th');
-            th.textContent = c;
+            th.textContent = look ? look.heads[i] : c;
             th.style.cursor = 'pointer';
             th.onclick = function() { sort(i, th); };
             trh.appendChild(th);
@@ -11161,7 +11734,10 @@ window.AoV = window.AoV || {
         thead.appendChild(trh);
         return thead;
     },
-    _tableBody: function(rows, cols, keys) {
+    // A cell that shows a number as the figure writes it carries the exact one in
+    // `data-sort-value`, which HTMXObjects' `sortTable` reads: `−0,078` and
+    // `1.234.567` do not read as numbers.
+    _tableBody: function(rows, cols, keys, look) {
         var tbody = document.createElement('tbody');
         rows.forEach(function(r) {
             var tr = document.createElement('tr');
@@ -11169,8 +11745,9 @@ window.AoV = window.AoV || {
             if (key !== undefined) tr.dataset.htmxoLinkKey = key;
             cols.forEach(function(c) {
                 var td = document.createElement('td');
-                var v = r[c];
-                td.textContent = (v === null || v === undefined) ? '' : String(v);
+                var v = look ? look.value(r, c) : r[c], none = v === null || v === undefined;
+                td.textContent = look ? look.text(r, c) : none ? '' : String(v);
+                if (look && (typeof v === 'number' || c === look.estimate)) td.dataset.sortValue = none ? '' : String(v);
                 tr.appendChild(td);
             });
             tbody.appendChild(tr);
@@ -11188,16 +11765,16 @@ window.AoV = window.AoV || {
     // (`_frameTables`); the pagers stay outside it, in reach. The pages
     // state lives on the wrapper (`_aovPages`): a saved page (⬇ HTML) drops
     // the rendered preview and builds it again.
-    _pagedTable: function(table, rows, cols, host, keys) {
+    _pagedTable: function(table, rows, cols, host, keys, look) {
         var self = this, wrap = document.createElement('div');
         wrap.className = 'aov-table-pages';
         var text = this._texts(host), lang = text('lang');
         var figure = host && host.closest ? host.closest('figure') : null;
         var csv = figure && figure.querySelector('button[data-aov-csv]');
         // `rows` belongs to the caller: sorting works on a copy.
-        wrap._aovPages = {rows: rows, view: rows.slice(), cols: cols, keys: keys || null, page: 0, text: text,
+        wrap._aovPages = {rows: rows, view: rows.slice(), cols: cols, keys: keys || null, look: look || null, page: 0, text: text,
             number: function(n) { return Number(n).toLocaleString(lang); }};
-        table.appendChild(this._tableHead(cols, function(i, th) { self._sortPages(wrap, i, th); }));
+        table.appendChild(this._tableHead(cols, function(i, th) { self._sortPages(wrap, i, th); }, look));
         table.appendChild(document.createElement('tbody'));
         var pager = function(live) {
             var nav = document.createElement('nav');
@@ -11231,7 +11808,7 @@ window.AoV = window.AoV || {
         st.page = Math.max(0, Math.min(st.page, pages - 1));
         var from = st.page * size, to = Math.min(from + size, st.view.length);
         var table = wrap.querySelector('table');
-        table.replaceChild(this._tableBody(st.view.slice(from, to), st.cols, st.keys), table.tBodies[0]);
+        table.replaceChild(this._tableBody(st.view.slice(from, to), st.cols, st.keys, st.look), table.tBodies[0]);
         this._linkShown(table);
         var frame = table.closest('.aov-table-frame');
         if (frame) frame.scrollTop = 0;
@@ -11295,11 +11872,11 @@ window.AoV = window.AoV || {
         again.focus();
     },
     // Sorts every row by column `col` and shows the first page. The order is
-    // HTMXObjects' `sortTable`'s on the text a cell shows: two texts that read
-    // as numbers by their number (an equal number by the texts, numbers in
-    // them read whole), else the texts in the reader's language; a second
-    // click reverses it. LOCKSTEP: `sortTable` in HTMXObjects, which sorts a
-    // table of up to `_TABLE_PAGE` rows.
+    // HTMXObjects' `sortTable`'s on the exact value a cell carries, or else its
+    // text: two that read as numbers by their number (an equal number by the
+    // texts, numbers in them read whole, a number cell before a text one), else
+    // the texts in the reader's language; a second click reverses it. LOCKSTEP:
+    // `sortTable` in HTMXObjects, which sorts a table of up to `_TABLE_PAGE` rows.
     _sortPages: function(wrap, col, th) {
         var st = wrap._aovPages, c = st.cols[col];
         var asc = th.dataset.sortDir !== 'asc';
@@ -11311,14 +11888,14 @@ window.AoV = window.AoV || {
         var words = new Intl.Collator().compare;
         var natural = new Intl.Collator(undefined, {numeric: true}).compare;
         var keyed = st.rows.map(function(r) {
-            var v = r[c], s = ((v === null || v === undefined) ? '' : String(v)).trim();
-            return {row: r, text: s, number: parseFloat(s)};
+            var v = st.look ? st.look.value(r, c) : r[c], s = ((v === null || v === undefined) ? '' : String(v)).trim();
+            return {row: r, text: s, number: parseFloat(s), numeric: !!st.look && typeof v === 'number'};
         });
         keyed.sort(function(a, b) {
             var d;
             if (!isNaN(a.number) && !isNaN(b.number)) {
                 d = a.number < b.number ? -1 : a.number > b.number ? 1 : 0;
-                if (!d) d = natural(a.text, b.text);
+                if (!d) d = Number(b.numeric) - Number(a.numeric) || (a.numeric ? 0 : natural(a.text, b.text));
             } else d = words(a.text, b.text);
             return asc ? d : -d;
         });
@@ -11351,7 +11928,8 @@ window.AoV = window.AoV || {
             if (body && body.dataset.aovRendered !== '1') {
                 var pid = body.dataset.aovPlotId;
                 var labels = body.dataset.aovLabels ? JSON.parse(body.dataset.aovLabels) : {};
-                if (pid) this.showPlotData(pid, body, labels);
+                var columns = body.dataset.aovColumns ? JSON.parse(body.dataset.aovColumns) : null;
+                if (pid) this.showPlotData(pid, body, labels, columns);
             }
         } else if (view === 'pretty') {
             var body = details.querySelector('.aov-data-pretty-body');
@@ -11365,7 +11943,7 @@ window.AoV = window.AoV || {
         this._frameTables(details);
     },
 
-    // Public: render a "point [lo, hi]" pretty summary table from the live
+    // Public: render a "point (lo–hi)" pretty summary table from the live
     // Vega view's source_0, which already holds the aggregated columns
     // produced by Julia. Two modes:
     //   1. Auto-detect: looks for __point__ or __median__ as the central col,
@@ -11376,9 +11954,12 @@ window.AoV = window.AoV || {
     //      mass (`95%`, `prob` its number) or the bound columns (`q025–q975`).
     //
     //   opts.ci: 'outer' (default, widest band) | 'inner' | Number (closest prob)
-    //   opts.sigfigs: significant figures for estimates and bounds (default 2)
-    //      Numeric row keys keep their values independently of this setting.
-    //   opts.value_label: header for the formatted value column (default 'value')
+    //   opts.sigfigs: significant figures for estimates and bounds. Without it
+    //      the interval's width sets the digits, as in the tooltip.
+    //      Numeric row keys stay distinct independently of this setting.
+    //   opts.value_label: the name of the value column (default 'value'), its
+    //      heading when the figure gives it no label
+    //   opts.table_columns: the columns to show (`_columnChoice`)
     //   opts.point: 'mean' when the point is the mean (default: the median)
     //   opts.point_label: a caption word replacing the median/mean text
     renderPrettySummary: function(id, container, opts) {
@@ -11393,17 +11974,12 @@ window.AoV = window.AoV || {
         }
         container.innerHTML = '';
         var labels = opts.labels || {};
-        var self = this;
+        var self = this, fig = this._tableFigure(id);
         groups.forEach(function(g) {
-            if (g.label !== null) {
-                var heading = document.createElement('h6');
-                heading.textContent = self._groupHeading(g, labels);
-                heading.style.margin = '0.5rem 0 0.25rem';
-                container.appendChild(heading);
-            }
-            var built = self._buildPrettyRows(g.rows, opts, text);
+            self._addTableHeading(container, groups, g, labels);
+            var built = self._buildPrettyRows(g.rows, opts, text, fig, self._columnChoice(opts.table_columns, g));
             if (!built) {
-                container.appendChild(self._buildSortableTable(g.rows, null, container, self._tableLink(id, g.rows, g.sources)));
+                container.appendChild(self._rawTable(id, g, fig, opts.table_columns, container, text));
                 return;
             }
             if (built.caption) {
@@ -11414,34 +11990,43 @@ window.AoV = window.AoV || {
             }
             var sources = g.sources && built.order.map(function(i) { return g.sources[i]; });
             container.appendChild(self._buildSortableTable(built.rows, built.cols, container,
-                self._tableLink(id, built.rows, sources)));
+                self._tableLink(id, built.rows, sources), built.look));
         });
+        this._warnColumns(id, opts.table_columns, this._plotGroups(id) || groups, fig);
         this._frameTables(container);
         container.dataset.aovRendered = '1';
     },
 
     // The sources of a plot's first dataset that holds a summary. Another layer's
     // rows come first when that layer does (observations under a ribbon), each
-    // in a dataset of its own. Without a summary, the plot's data as usual.
+    // in a dataset of its own. A source of merged rows that "Show data" leaves
+    // out, such as a reference line's, is left out here too. Without a summary,
+    // the plot's data as usual.
     _summaryGroups: function(id, opts) {
         var view = this.views[id];
         if (!view) return null;
         var self = this;
-        var hasSummary = function(g) { return self._buildPrettyRows(g.rows, opts) !== null; };
+        var hasSummary = function(g) { return self._summaryPlan(g.rows, opts) !== null; };
+        var drawn = (this._drawnDatasets(id) || []).map(function(d) { return d.name; });
+        var listed = this._plotGroups(id).map(function(g) { return g.label; });
         for (var i = 0; ; i++) {
             var rows;
             try { rows = this._selectFiltered(id, this._withoutPads(view.data('source_' + i))); } catch (e) { break; }
             var groups = this._splitBySource(rows);
-            if (groups.some(hasSummary)) return groups;
+            if (!groups.some(hasSummary)) continue;
+            groups = groups.filter(function(g) { return g.label === null || listed.indexOf(g.label) !== -1 || hasSummary(g); });
+            var place = drawn.indexOf('source_' + i) + 1;
+            groups.forEach(function(g) { g.names = g.label !== null ? [g.label] : place ? ['_s' + place] : []; });
+            return groups;
         }
         return this._plotGroups(id);
     },
 
-    // LOCKSTEP: `plot_summary_table` (src/plot_summary_table.jl) is this
-    // computation for a lowered spec; test/plot_summary_table.jl compares them.
-    _buildPrettyRows: function(rows, opts, text) {
+    // The column of the estimate, the bands and the band `opts.ci` picks of
+    // rows that hold a summary, or null. LOCKSTEP: `_summary_plan`
+    // (src/plot_summary_table.jl).
+    _summaryPlan: function(rows, opts) {
         if (!rows || !rows.length) return null;
-        text = text || this._texts(null);
         var first = rows[0];
         var pointCol = opts.point_col ||
             ('__point__' in first ? '__point__' :
@@ -11491,24 +12076,73 @@ window.AoV = window.AoV || {
         } else {
             pick = bands[bands.length - 1];
         }
+        return {pointCol: pointCol, bands: bands, pick: pick};
+    },
 
-        var sigfigs = (opts.sigfigs === undefined) ? 2 : opts.sigfigs;
-        var fmt = function(x) {
-            if (x === null || x === undefined || (typeof x === 'number' && isNaN(x))) return '';
-            if (typeof x !== 'number') return String(x);
-            return parseFloat(x.toPrecision(sigfigs)).toString();
+    // A cell of the summary's value column, `s` = {median, lo, hi}: as the
+    // tooltip and the readout write it (`_readoutText`), or with `sigfigs` each
+    // number at that many significant digits, in the same form. An estimate
+    // without both bounds stands alone, and `–` stands for none. Values that
+    // are no numbers are shown as they are.
+    // LOCKSTEP: `_summary_cell` (src/plot_summary_table.jl).
+    _summaryCell: function(fig, s, sigfigs) {
+        var none = function(v) { return v === null || v === undefined || v !== v; };
+        if (none(s.median)) return '–';
+        var banded = !none(s.lo) && !none(s.hi);
+        if ([s.median, s.lo, s.hi].some(function(v) { return !none(v) && typeof v !== 'number'; })) {
+            return String(s.median) + (banded ? ' (' + s.lo + '–' + s.hi + ')' : '');
+        }
+        if (!sigfigs) return this._readoutText(fig.view, {median: s.median, lo: banded ? s.lo : null,
+            hi: banded ? s.hi : null, banded: true, counts: s.counts}, fig.words);
+        var self = this, p = Math.min(15, sigfigs);
+        var rounded = function(v) { return parseFloat(v.toPrecision(sigfigs)); };
+        var unit = this._compactUnit((banded ? [s.median, s.lo, s.hi] : [s.median]).map(rounded), 0, fig.words);
+        var write = function(v) {
+            var x = rounded(v) / Math.pow(10, unit ? unit.power : 0), a = Math.abs(x);
+            return (a > 0 && a < 1e-4 && self._powerText(fig.fmt, x, p)) || fig.fmt(',.' + p + '~r')(x);
         };
+        var worded = function(v) { return unit ? unit.before + write(v) + unit.after : write(v); };
+        return worded(s.median) + (banded ? ' (' + write(s.lo) + (s.lo < 0 || s.hi < 0 ? ' – ' : '–') + worded(s.hi) + ')' : '');
+    },
+
+    // The key columns a summary shows: those the figure draws, and an undrawn
+    // one where rows would otherwise read as the same. Tried from the last
+    // column on, so numbers go before names.
+    // LOCKSTEP: `_summary_keys` (src/plot_summary_table.jl).
+    _summaryKeys: function(rows, keys, drawn) {
+        var count = function(cols) {
+            var seen = new Set();
+            rows.forEach(function(r) { seen.add(JSON.stringify(cols.map(function(c) { return r[c] === undefined ? null : r[c]; }))); });
+            return seen.size;
+        };
+        var shown = keys.filter(function(c) { return drawn[c]; });
+        if (shown.length === keys.length) return keys;
+        var all = count(keys);
+        if (count(shown) === all) return shown;
+        return keys.slice().reverse().reduce(function(kept, c) {
+            var less = kept.filter(function(k) { return k !== c; });
+            return drawn[c] || count(less) !== all ? kept : less;
+        }, keys);
+    },
+
+    // The summary of one dataset's rows, null when they hold none: its rows, the
+    // columns to show, how they read (_tableLook) and the caption. `fig` is
+    // `_tableFigure`'s, `choice` the columns a page lists.
+    // LOCKSTEP: `plot_summary_table` (src/plot_summary_table.jl) is this
+    // computation for a lowered spec; test/plot_summary_table.jl compares them.
+    _buildPrettyRows: function(rows, opts, text, fig, choice) {
+        var plan = this._summaryPlan(rows, opts);
+        if (!plan) return null;
+        var self = this, first = rows[0], pointCol = plan.pointCol, pick = plan.pick, facts = fig.facts;
         var label = opts.value_label || text('value');
         var pointLabel = opts.point_label || text(opts.point === 'mean' ? 'mean' : 'median');
 
         var hidden = {};
         hidden[pointCol] = 1;
-        bands.forEach(function(b) { hidden[b.lo] = 1; hidden[b.hi] = 1; });
+        plan.bands.forEach(function(b) { hidden[b.lo] = 1; hidden[b.hi] = 1; });
 
         var visibleSourceCols = Object.keys(first).filter(function(c) {
-            if (hidden[c]) return false;
-            if (c.indexOf('__') === 0) return false;
-            return true;
+            return !hidden[c] && c !== label && c.indexOf('__') !== 0;
         });
         // Categorical first (alpha), then numeric (alpha), then the value col.
         var stringCols = [], numericCols = [];
@@ -11523,34 +12157,57 @@ window.AoV = window.AoV || {
             (isNumeric ? numericCols : stringCols).push(c);
         });
         stringCols.sort(); numericCols.sort();
-        var keyCols = stringCols.concat(numericCols);
-        var orderedCols = keyCols.concat([label]);
+        var allKeys = stringCols.concat(numericCols);
+        var cols = this._chosenColumns(choice, allKeys.concat([label])) ||
+            this._summaryKeys(rows, allKeys, facts.drawn).concat([label]).map(function(n) { return {name: n, given: null}; });
+        var shown = cols.map(function(c) { return c.name; });
+        // Rows read along the columns shown, then along the others, each in the
+        // order the figure states for it.
+        var keyCols = shown.filter(function(c) { return c !== label; });
+        keyCols = keyCols.concat(allKeys.filter(function(c) { return keyCols.indexOf(c) === -1; }));
 
         // Julia's summaries come in hash order, so read along the key columns.
         // `order[i]` is the place in `rows` of the row built into `built[i]`.
         var empty = function(v) { return v === null || v === undefined; };
+        var places = {};
+        keyCols.forEach(function(c) { if (facts.orders[c]) places[c] = self._statedPlaces(facts.orders[c], rows, c); });
         var order = rows.map(function(r, i) { return i; }).sort(function(ia, ib) {
             var a = rows[ia], b = rows[ib];
             for (var i = 0; i < keyCols.length; i++) {
-                var x = a[keyCols[i]], y = b[keyCols[i]];
+                var c = keyCols[i], x = a[c], y = b[c];
                 if (empty(x) || empty(y)) {
                     if (empty(x) && empty(y)) continue;
                     return empty(x) ? 1 : -1;
                 }
-                if (typeof x !== 'number' || typeof y !== 'number') { x = String(x); y = String(y); }
-                if (x !== y) return x < y ? -1 : 1;
+                if (places[c] && places[c][ia] !== places[c][ib]) return places[c][ia] < places[c][ib] ? -1 : 1;
+                var d = self._compareKeys(x, y);
+                if (d) return d;
             }
             return ia - ib;
         });
+        var estimates = new Map();
         var built = order.map(function(i) {
             var r = rows[i], out = {};
             visibleSourceCols.forEach(function(c) { out[c] = r[c]; });
-            out[label] = fmt(r[pointCol]) + ' [' + fmt(r[pick.lo]) + ', ' + fmt(r[pick.hi]) + ']';
+            out[label] = self._summaryCell(fig, {median: r[pointCol], lo: r[pick.lo], hi: r[pick.hi],
+                counts: opts.counts}, opts.sigfigs);
+            estimates.set(out, r[pointCol]);
             return out;
         });
-
-        var caption = text('interval', {point: pointLabel, width: pick.label});
-        return {rows: built, cols: orderedCols, caption: caption, order: order};
+        var exact = {};
+        keyCols.forEach(function(c) {
+            var types = facts.types[c] || {};
+            if (numericCols.indexOf(c) !== -1 && !types.temporal) exact[c] =
+                self._distinctNumbers(fig.fmt, rows.map(function(r) { return r[c]; }), self._isCode(types));
+        });
+        var heads = this._distinctHeadings(cols.map(function(c) {
+            var source = c.name === label ? pointCol : c.name;
+            return {name: c.name, given: c.given, title: facts.titles[source] || (c.name === label ? facts.value : null),
+                tip: facts.tips[source], axis: facts.axes[source]};
+        }));
+        var look = this._tableLook(fig, heads, {exact: exact, estimate: label, of: function(r) { return estimates.get(r); }});
+        var caption = shown.indexOf(label) === -1 ? null : text('interval', {point: pointLabel, width: pick.label});
+        return {rows: built, cols: shown, look: look, caption: caption, order: order};
     },
 
     // Wire a signal to an HTMX GET request (`to_node(...; signals=…)`).
@@ -11603,6 +12260,7 @@ window.AoV = window.AoV || {
     // (minus its data copy) so update_spec can re-apply it to a refreshed
     // spec when no picker builder is registered for the plot.
     remapEncoding: function(id, mapping) {
+        var self = this;
         this._settleWaiting(id);
         var spec = this._remappedSpec(id, mapping);
         if (!spec) return;
@@ -11616,6 +12274,8 @@ window.AoV = window.AoV || {
         var savedOrig = this._origSpecs[id];
         this._embed(id, spec, this._embedOpts[id], true);
         this._origSpecs[id] = savedOrig;
+        // Other channels: other headings and columns in the data tables.
+        this.whenReady(id, function() { self._refreshTables(id); });
     },
 
     // The colour encoding a remap assigns to `field`. A field the layer
@@ -11920,8 +12580,10 @@ window.AoV = window.AoV || {
         }
         // A fitted curve, a density, an ECDF and a faceted histogram's bars are
         // computed in the layer's transforms once per mark, so they group by the
-        // columns that tell its marks apart. `_ungroup` takes those out before
-        // the channels change, and `_regroup` puts in the new ones.
+        // columns that tell its marks apart, and by the panels' columns, because
+        // Vega-Lite may run them before it splits the rows into panels.
+        // `_ungroup` takes those out before the channels change, and `_regroup`
+        // puts in the new ones. `facet` is the operator around the layer.
         function _markFields(l) {
             var enc = l && l.encoding || {}, fields = [];
             ['color', 'detail', 'strokeDash', 'shape'].forEach(function(ch) {
@@ -11931,33 +12593,75 @@ window.AoV = window.AoV || {
             });
             return fields;
         }
+        function _panelFields(l, facet) {
+            var enc = l && l.encoding || {}, fields = [];
+            [facet, facet && facet.row, facet && facet.column, enc.row, enc.column, enc.facet].forEach(function(f) {
+                if (f && f.field !== undefined && fields.indexOf(f.field) === -1) fields.push(f.field);
+            });
+            return fields;
+        }
         function _markTransforms(l) {
-            // One fit over all rows in a fixed colour stays one fit.
-            if (!l || l._keep_color || self._fixedMarkColor(l)) return [];
-            return (Array.isArray(l.transform) ? l.transform : []).filter(function(t) {
+            var ts = l && (l._aovFit || l).transform;
+            return (Array.isArray(ts) ? ts : []).filter(function(t) {
                 return t && (t.density || t.regression || t.loess ||
                     [].concat(t.window || [], t.joinaggregate || [], t.aggregate || []).some(function(o) {
                         return o && self._MARK_COUNTS.indexOf(o.as) !== -1;
                     }));
             });
         }
-        function _ungroup(l) {
-            var fields = _markFields(l);
+        function _groupFields(l, facet) {
+            // One fit over all rows in a fixed colour stays one fit.
+            var fixed = !l || l._keep_color || self._fixedMarkColor(l);
+            return (fixed ? [] : _markFields(l)).concat(_panelFields(l, facet));
+        }
+        function _ungroup(l, facet) {
+            var fields = _groupFields(l, facet);
             _markTransforms(l).forEach(function(t) {
                 t.groupby = (t.groupby || []).filter(function(f) { return fields.indexOf(f) === -1; });
             });
         }
-        function _regroup(l) {
-            var fields = _markFields(l);
+        function _regroup(l, facet) {
+            var fields = _groupFields(l, facet);
             _markTransforms(l).forEach(function(t) {
-                t.groupby = (t.groupby || []).concat(fields);
+                t.groupby = (t.groupby || []).slice();
+                fields.forEach(function(f) { if (t.groupby.indexOf(f) === -1) t.groupby.push(f); });
                 if (!t.groupby.length) delete t.groupby;
             });
         }
+        // The rows of a fit computed in Julia hold as long as the pick
+        // splits it into the same groups and panels over the same axes. Else
+        // the browser fits its line (`_browserFits`). `_splits` lists what
+        // each fit is split by; `_refit` compares that list to the one from
+        // before the pick. A `facet` splits the figure's own table only: rows
+        // a layer holds itself, as in a figure drawn without panels, would
+        // all be drawn in every panel.
+        function _splits(layers) {
+            return layers.filter(function(l) { return l && l._aovFit; }).map(function(l) {
+                var by = {};
+                l._aovFit.transform.forEach(function(t) {
+                    (t.groupby || []).forEach(function(f) { by[self._fieldName(f)] = true; });
+                });
+                return [l, JSON.stringify(Object.keys(by).sort())];
+            });
+        }
+        function _refit(before, layers, facet) {
+            var now = _splits(layers);
+            return self._browserFits(spec, function(l) {
+                var split = function(list) { return (list.find(function(e) { return e[0] === l; }) || [])[1]; };
+                var fit = l._aovFit.transform.find(_fitted);
+                return split(before) !== split(now) || l.data && _panelFields(l, facet).length || [['x', fit.on], ['y', fit[_fitted(fit)]]].some(function(axis) {
+                    return mapping[axis[0]] && self._fieldName(mapping[axis[0]]) !== self._fieldName(axis[1]);
+                });
+            });
+        }
+        // The key under which a fit's transform names the column it fits, if `t` is one.
+        function _fitted(t) { return t && (t.loess ? 'loess' : t.regression ? 'regression' : ''); }
         // Each axis swap rewrites the encoding's field, re-infers its type from
         // a sample value, and refreshes the axis title and any tooltip entry
         // naming the old field. An empty field keeps the axis. Layers tagged
-        // `_no_axis_remap` (value axes bound to computed columns) are skipped.
+        // `_no_axis_remap` (value axes bound to computed columns) are skipped,
+        // and so is a fit still drawn from Julia's rows, whose axes the
+        // pick left alone.
         function _remapAxis(axis, layers) {
             var newField = mapping[axis];
             if (!newField) return;
@@ -11967,9 +12671,19 @@ window.AoV = window.AoV || {
             var row = vals.find(function(r) { return r && r[name] !== undefined && r[name] !== null; });
             var newType = row ? _inferType(row[name]) : null;
             layers.forEach(function(l) {
-                if (!l || l._no_axis_remap) return;
+                if (!l || l._no_axis_remap || l._aovFit) return;
                 var enc = l.encoding && l.encoding[axis];
                 if (!enc || typeof enc !== 'object' || enc.field === undefined) return;
+                // The axis is what a fit is computed over. It draws the fit's
+                // own columns, which are named after the axes unless `as` says
+                // otherwise.
+                var fit = (l.transform || []).find(_fitted);
+                if (fit) fit[axis === 'x' ? 'on' : _fitted(fit)] = newField;
+                if (fit && fit.as) {
+                    self._clearRemappedAxisDomain(enc, newField);
+                    enc.title = _fieldTitle(newField);
+                    return;
+                }
                 var oldField = enc.field;
                 if (newType) {
                     enc.type = newType;
@@ -12009,7 +12723,8 @@ window.AoV = window.AoV || {
                 return Array.isArray(layersC) ? layersC : null;
             }
             var layersC = [].concat.apply([], kidsC.map(function(child) { return _kidLayersC(child) || []; }));
-            layersC.forEach(_ungroup);
+            var splitC = _splits(layersC);
+            kidsC.forEach(function(child) { (_kidLayersC(child) || []).forEach(function(l) { _ungroup(l, child.facet); }); });
             if ('column' in mapping) {
                 console.info(stackC ?
                     'AoV.remapEncoding: column remap is not supported on per-panel-scale (stacked or wrapped) figures; keeping the authored panels.' :
@@ -12046,7 +12761,10 @@ window.AoV = window.AoV || {
                 });
             }
             _remapDetail(layersC);
-            layersC.forEach(_regroup);
+            kidsC.forEach(function(child) { (_kidLayersC(child) || []).forEach(function(l) { _regroup(l, child.facet); }); });
+            if (_refit(splitC, layersC)) {
+                layersC = [].concat.apply([], kidsC.map(function(child) { return _kidLayersC(child) || []; }));
+            }
             _remapAxis('x', layersC);
             _remapAxis('y', layersC);
 
@@ -12061,7 +12779,8 @@ window.AoV = window.AoV || {
         var isFaceted = !!(spec.facet || (spec.spec && spec.spec.layer));
         var view = isFaceted ? spec.spec || {} : spec;
         var layers = view.layer || [view];
-        layers.forEach(_ungroup);
+        var split = _splits(layers);
+        layers.forEach(function(l) { _ungroup(l, spec.facet); });
 
         // Migrate encoding-based row/column to facet key structure
         // (encoding.row/column is VL inline faceting that conflicts with facet key)
@@ -12382,7 +13101,8 @@ window.AoV = window.AoV || {
         }
 
         _remapDetail(layers);
-        layers.forEach(_regroup);
+        layers.forEach(function(l) { _regroup(l, spec.facet); });
+        if (_refit(split, layers, spec.facet)) layers = (isFaceted ? spec.spec : spec).layer;
         _remapAxis('x', layers);
         _remapAxis('y', layers);
 
