@@ -5,6 +5,13 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.11
+
+- A figure's caption is now its `<figcaption>`, and screen readers announce the
+  chart by it. They used to say only "AoV plot". A specification's own
+  `description` still comes first. Packages get this when they install the theme
+  files again with `vitepress_theme_install`; captions look the same.
+
 ## 0.1.10
 
 - The guide loads figure scripts with AlgebraOfVega's `write_vitepress_head`

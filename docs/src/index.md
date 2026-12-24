@@ -138,7 +138,10 @@ makedocs(...; warnonly=Documenter.except(:eval_block))
 
 Figures are fenced ```` ```vega-lite ```` blocks. Copy the theme script that
 draws them with `DocsFits.vitepress_theme_install("docs/src/.vitepress/theme")`,
-and call `setupVegaFigures(router)` in the theme's `enhanceApp`.
+and call `setupVegaFigures(router)` in the theme's `enhanceApp`. The script turns
+the `caption` into the figure's `<figcaption>`. The caption also names the chart
+for screen readers, unless the specification sets its own name with
+`config(description="…")`.
 
 The scripts and styles the figures need come from AlgebraOfVega 0.2.192 or
 later. Write them before `makedocs`:
