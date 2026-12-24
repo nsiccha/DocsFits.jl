@@ -126,6 +126,9 @@ end
 ```
 ````
 
+An `@example` block works as well. It shows its code above the table or figure,
+and later `@example` blocks of the same name can use its variables.
+
 ## The docs build
 
 In `docs/make.jl`, include the fits file and keep `:eval_block` failures fatal,
