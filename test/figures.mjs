@@ -8,7 +8,7 @@ import test from 'node:test'
 
 const source = stripTypeScriptTypes(readFileSync(
   new URL('../assets/vitepress/docsfits-figure.ts', import.meta.url), 'utf8',
-)).replace('export function setupVegaFigures', 'function setupVegaFigures')
+)).replaceAll(/^export /gm, '')
 
 // The two forms a figure has on a page, each with the selector that finds it: a
 // Markdown fence, and the HTML of an `@example` result (test/runtests.jl checks
@@ -16,7 +16,8 @@ const source = stripTypeScriptTypes(readFileSync(
 const FENCE = { tagName: 'DIV', className: 'language-vega-lite extra', selector: 'div[class*="language-vega-lite"]' }
 const EXAMPLE = { tagName: 'PRE', className: '', selector: 'pre:has(> code.language-vega-lite)' }
 
-function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"point"}', form = FENCE } = {}) {
+function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"point"}', form = FENCE,
+  setup = (context, router) => context.setupVegaFigures(router) } = {}) {
   const nodes = [], frames = [], timers = [], embeds = [], routes = []
   const page = { children: nodes, insertBefore(note, wrapper) {
     note.classList.node = note
@@ -83,7 +84,7 @@ function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"p
   if (vega) context.vegaEmbed = () => { throw Error('adapter must delegate to AoV') }
   runInContext(source, context)
   const router = { onAfterRouteChange(to) { routes.push(to) } }
-  context.setupVegaFigures(router)
+  setup(context, router)
   const frame = () => { for (const callback of frames.splice(0)) callback() }
   frame()
   return { wrapper, receipt, nodes, embeds, timers, context, runtime, addFence, routes,
@@ -188,6 +189,15 @@ test('later routes retain existing hooks and embed each new fence once with uniq
   assert.equal(f.embeds.length, 2)
   assert.equal(new Set([...f.embeds.map(e => e.id), 'docsfits-figure-2']).size, 3)
   assert.ok(f.nodes.includes(caption))
+})
+
+test("the plugin's theme function draws the same figures from VitePress's context", () => {
+  // `const` makes no property of the context, so call it by name inside.
+  const f = fixture({ setup: (context, router) => runInContext('enhanceApp', context)({ app: {}, router, siteData: {} }) })
+  f.addFence()
+  f.navigate('/second')
+  assert.deepEqual(f.routes, ['/second'])
+  assert.equal(f.embeds.length, 2)
 })
 
 test('malformed JSON stays readable with one accessible error across route callbacks', () => {

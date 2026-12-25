@@ -1,6 +1,7 @@
 // DocsFits' VitePress boundary: fenced JSON -> AlgebraOfVega's shared runtime.
 // AlgebraOfVega's write_vitepress_head supplies the scripts and styles it needs.
-// Call setupVegaFigures in enhanceApp.
+// DocsFits.figures_plugin calls enhanceApp from the default theme. A theme of its
+// own can call setupVegaFigures in its enhanceApp instead.
 //
 // Read textContent: Shiki splits JSON across spans; Markdown and Vue leave
 // fenced content untouched. If either runtime is unavailable, keep the fence
@@ -97,3 +98,5 @@ export function setupVegaFigures(router: any) {
     schedule()
   }
 }
+
+export const enhanceApp = ({ router }: any) => setupVegaFigures(router)

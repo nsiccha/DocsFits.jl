@@ -139,38 +139,33 @@ table:
 makedocs(...; warnonly=Documenter.except(:eval_block))
 ```
 
-Figures are fenced ```` ```vega-lite ```` blocks. Copy the theme script that
-draws them with `DocsFits.vitepress_theme_install("docs/src/.vitepress/theme")`,
-and call `setupVegaFigures(router)` in the theme's `enhanceApp`. The script turns
-the `caption` into the figure's `<figcaption>`. The caption also names the chart
-for screen readers, unless the specification sets its own name with
-`config(description="…")`.
-
-The scripts and styles the figures need come from AlgebraOfVega 0.2.192 or
-later. Write them before `makedocs`:
+Figures are fenced ```` ```vega-lite ```` blocks, which a script in the browser
+draws. On a site built with DocumenterVitepress, one plugin adds that script and
+everything it needs:
 
 ```julia
-using AlgebraOfVega
-write_vitepress_head("docs/src/.vitepress/vega-head.mts", "docs/src/public")
+using Documenter, DocumenterVitepress, DocsFits, AlgebraOfVega
+
+makedocs(...; plugins=[DocsFits.figures_plugin()], warnonly=Documenter.except(:eval_block))
 ```
 
-Then import the module in `config.mts` and add its entries to the `head` list:
+The site needs no theme file and no change in `config.mts`. The plugin needs
+version 0.3.15 or later of
+[our DocumenterVitepress fork](https://github.com/nsiccha/DocumenterVitepress.jl/tree/dogfood).
+If the site has its own `theme/index.ts`, keep the two
+`// __DV_PLUGIN_COMPONENT_…__` comments of the default theme in it. The build
+warns when they are missing, and the figures then stay text.
 
-```ts
-import vegaHead from './vega-head.mts'
+The script turns the `caption` into the figure's `<figcaption>`. The caption also
+names the chart for screen readers, unless the specification sets its own name
+with `config(description="…")`. AlgebraOfVega handles host colors, theme changes,
+redraw errors and disposal on navigation. Missing scripts leave the specification
+readable; malformed JSON keeps its fence with a parse error.
 
-export default defineConfig({
-  head: [
-    // the site's other entries
-    ...vegaHead(baseTemp.base),
-  ],
-})
-```
-
-Both outputs are written again on each build, so keep `vega-head.mts` and
-`public/aov/` out of version control. AlgebraOfVega handles host colors, theme
-changes, redraw errors and disposal on navigation. Missing scripts leave the
-specification readable; malformed JSON keeps its fence with a parse error.
+Another VitePress site can install the same parts itself. Before the build, call
+[`DocsFits.vitepress_theme_install`](@ref) for the script and AlgebraOfVega's
+`write_vitepress_head` for the `head` entries. Then call `setupVegaFigures(router)`
+in the theme's `enhanceApp`.
 
 ## Check the pages
 

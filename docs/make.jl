@@ -1,5 +1,5 @@
 using Documenter, DocumenterVitepress, DocsFits
-using AlgebraOfVega: write_vitepress_head
+import AlgebraOfVega # DocsFits.figures_plugin takes the figures' scripts from it
 
 # The example page's fit. The docs build constructs it with a version-only
 # harness: it fetches the summary from the docs-fits release and never samples.
@@ -7,14 +7,10 @@ const DOCS_DIR = @__DIR__
 include(joinpath(DOCS_DIR, "fits.jl"))
 const EXAMPLE_FIT = regression_fit(Harness(HARNESS_VERSION))
 
-# The script that draws ```vega-lite figures, from DocsFits' own assets.
-DocsFits.vitepress_theme_install(joinpath(DOCS_DIR, "src", ".vitepress", "theme"))
-# The scripts and styles those figures need, for config.mts's `head`.
-write_vitepress_head(joinpath(DOCS_DIR, "src", ".vitepress", "vega-head.mts"), joinpath(DOCS_DIR, "src", "public"))
-
 makedocs(
     sitename = "DocsFits.jl",
     modules  = [DocsFits],
+    plugins  = [DocsFits.figures_plugin()],
     format   = DocumenterVitepress.MarkdownVitepress(
         repo = "github.com/nsiccha/DocsFits.jl",
         devurl = "dev",
