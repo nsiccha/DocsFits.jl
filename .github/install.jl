@@ -4,9 +4,9 @@
 #
 #     julia --project=test .github/install.jl
 #
-# This file names no package. Another repository downloads it at a fixed commit
-# and runs it the same way. A path source, such as `DocsFits = {path = ".."}`,
-# selects the checkout under test.
+# This file names no package. Another repository fetches it with git at a fixed
+# commit and runs it the same way (see the guide, docs/src/index.md). A path
+# source, such as `DocsFits = {path = ".."}`, selects the checkout under test.
 #
 # Every version of Julia gets the same packages. If two pins name different
 # commits of one package, the script stops before it installs anything.

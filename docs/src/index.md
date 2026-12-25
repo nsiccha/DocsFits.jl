@@ -180,13 +180,17 @@ executes, banned words, page lengths, examples without an executed block or a
 figure, links to missing pages, and generated files in Git.
 
 A check before landing often runs in a fresh clone, where no package is
-installed. `src/Lint.jl` needs none, so load that file at a fixed commit. This is
-a complete `docs/lint.jl`:
+installed. `src/Lint.jl` needs none, so load that file at a fixed commit. Fetch it
+with git: `raw.githubusercontent.com` answers some requests from GitHub's own
+machines with an error (503), which ends the job. This is a complete
+`docs/lint.jl`:
 
 ```julia
-using Downloads
 const COMMIT = "…"  # the full SHA of a DocsFits commit
-include(Downloads.download("https://raw.githubusercontent.com/nsiccha/DocsFits.jl/$COMMIT/src/Lint.jl"))
+const DOCSFITS = mktempdir()
+run(`git clone --quiet --no-checkout https://github.com/nsiccha/DocsFits.jl $DOCSFITS`)
+run(`git -C $DOCSFITS checkout --quiet --detach $COMMIT`)
+include(joinpath(DOCSFITS, "src", "Lint.jl"))
 include("pages.jl")  # defines PAGES, the list that makedocs gets
 Lint.lint_docs(@__DIR__, PAGES; figure="fit_figure(")
 ```
@@ -194,6 +198,25 @@ Lint.lint_docs(@__DIR__, PAGES; figure="fit_figure(")
 `julia docs/lint.jl` is then the check, and `docs/make.jl` includes the same
 file. Differences between sites are options, such as the text that marks the end
 of an example, or a page whose code the documentation environment cannot run.
+
+## Install pinned packages in CI
+
+Julia 1.10 ignores `[sources]`. DocsFits' `.github/install.jl` installs an
+environment at the commits that its `Project.toml` and its dependencies pin
+there, on every Julia version, and stops if two pins disagree. It works for any
+package. Fetch it with git as well, in the workflow step that installs the test
+environment:
+
+```yaml
+- name: Install dependencies
+  run: |
+    git clone --quiet --no-checkout https://github.com/nsiccha/DocsFits.jl "${{ runner.temp }}/DocsFits.jl"
+    git -C "${{ runner.temp }}/DocsFits.jl" checkout --quiet --detach …  # the full SHA of a DocsFits commit
+    julia --project=test "${{ runner.temp }}/DocsFits.jl/.github/install.jl"
+```
+
+The script rewrites the environment's `Project.toml`, so run it only in a
+disposable checkout.
 
 ## Constraints
 
