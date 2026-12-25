@@ -5,6 +5,14 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.13
+
+- `DocsFits.figures_plugin()` in the `plugins` of `makedocs` draws a
+  DocumenterVitepress site's figures. The site needs no theme file, no change in
+  `config.mts`, and none of the files that `vitepress_theme_install` and
+  `write_vitepress_head` write. It needs version 0.3.15 of our
+  DocumenterVitepress fork. The two functions stay for other sites.
+
 ## 0.1.12
 
 - A figure that ends an `@example` block is drawn, with its caption, as in an

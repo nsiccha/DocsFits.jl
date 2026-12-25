@@ -123,7 +123,7 @@ end
 
 A figure as a fenced ```` ```vega-lite ```` block holding the Vega-Lite
 specification as JSON. The VitePress theme script `docsfits-figure.ts`
-(installed by `DocsFits.vitepress_theme_install`) swaps a chart in for it at
+(added by `DocsFits.figures_plugin`) swaps a chart in for it at
 page load, as a `<figure>` with `caption` as its `<figcaption>`. The caption is
 the italic paragraph after the block, so a figure written by hand in Markdown
 gets one the same way.

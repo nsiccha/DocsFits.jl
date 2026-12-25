@@ -21,9 +21,6 @@ import '@nolebase/vitepress-plugin-enhanced-readabilities/client/style.css'
 import './style.css' // You could setup your own, or else a default will be copied.
 import './docstrings.css' // You could setup your own, or else a default will be copied.
 import Banner from '@/Banner.vue'
-// Draws the ```vega-lite figures DocsFits.fit_figure emits; copied from DocsFits'
-// assets by DocsFits.vitepress_theme_install in docs/make.jl.
-import { setupVegaFigures } from './docsfits-figure'
 import './overrides.css' // You could setup your own, or else a default will be copied.
 
 // `v-exec-scripts` runs the <script> tags inside a `v-html`'d block: innerHTML never executes
@@ -63,7 +60,6 @@ export const Theme: ThemeConfig = {
   },
   enhanceApp({ app, router, siteData }) {
     enhanceAppWithTabs(app);
-    setupVegaFigures(router);
     app.component('VersionPicker', VersionPicker);
     app.component('AuthorBadge', AuthorBadge)
     app.component('Authors', Authors)

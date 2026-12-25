@@ -4,8 +4,3 @@ package-lock.json
 site/
 cache
 fits-cache/
-src/.vitepress/theme/docsfits-figure.ts
-
-# Generated from the installed AlgebraOfVega at docs build time.
-src/.vitepress/vega-head.mts
-src/public/aov/

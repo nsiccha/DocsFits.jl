@@ -19,7 +19,7 @@ url = "https://github.com/nsiccha/AlgebraOfVega.jl"
 path = ".."
 
 [sources.DocumenterVitepress]
-rev = "35f9df9da53662dfc20d7ee2f7dcc0d243e60073"
+rev = "2cdd423061c62a421e9d471756c90d40f921075f"
 url = "https://github.com/nsiccha/DocumenterVitepress.jl.git"
 
 [sources.NodeJS]
@@ -32,9 +32,9 @@ url = "https://github.com/nsiccha/PrecompileTools.jl.git"
 
 [compat]
 AlgebraOfVega = "0.2.192"
-DocsFits = "0.1.4"
+DocsFits = "0.1.13"
 Documenter = "1.20"
-DocumenterVitepress = "0.3.14"
+DocumenterVitepress = "0.3.15"
 MCMCDiagnosticTools = "0.3.20"
 NodeJS = "2.0.2"
 PrecompileTools = "1.4"

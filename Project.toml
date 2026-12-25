@@ -1,7 +1,7 @@
 name = "DocsFits"
 uuid = "66c51dce-5c3a-463d-ac68-e5e6d4c53273"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com> and contributors"]
-version = "0.1.12"
+version = "0.1.13"
 
 [deps]
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
@@ -16,9 +16,11 @@ Tar = "a4e569a6-e804-4fa4-b0f3-eef7a1d5b13e"
 
 [weakdeps]
 AlgebraOfVega = "a2420894-485a-4f42-a4fc-c4323ec6fb2b"
+DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
 
 [extensions]
 DocsFitsAlgebraOfVegaExt = "AlgebraOfVega"
+DocsFitsDocumenterVitepressExt = ["AlgebraOfVega", "DocumenterVitepress"]
 
 [sources]
 DynamicObjects = {url = "https://github.com/nsiccha/DynamicObjects.jl", rev = "pre-inference"}
@@ -26,8 +28,9 @@ DynamicObjects = {url = "https://github.com/nsiccha/DynamicObjects.jl", rev = "p
 PrecompileTools = {url = "https://github.com/nsiccha/PrecompileTools.jl.git", rev = "e1198b45970f68eb507df5088696ce49684c7eff"}
 
 [compat]
-AlgebraOfVega = "0.2.104"
+AlgebraOfVega = "0.2.192"
 Dates = "1.10"
+DocumenterVitepress = "0.3"
 Downloads = "1.6"
 DynamicObjects = "0.5.64"
 Markdown = "1.10"
