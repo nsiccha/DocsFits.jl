@@ -5,6 +5,13 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.12
+
+- A figure that ends an `@example` block is drawn, with its caption, as in an
+  `@eval` block. On DocumenterVitepress sites the page used to show the
+  specification's JSON instead. Packages get this when they install the theme
+  files again with `vitepress_theme_install`.
+
 ## 0.1.11
 
 - A figure's caption is now its `<figcaption>`, and screen readers announce the

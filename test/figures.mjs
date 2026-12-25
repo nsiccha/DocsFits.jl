@@ -10,7 +10,13 @@ const source = stripTypeScriptTypes(readFileSync(
   new URL('../assets/vitepress/docsfits-figure.ts', import.meta.url), 'utf8',
 )).replace('export function setupVegaFigures', 'function setupVegaFigures')
 
-function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"point"}' } = {}) {
+// The two forms a figure has on a page, each with the selector that finds it: a
+// Markdown fence, and the HTML of an `@example` result (test/runtests.jl checks
+// that HTML in a docs build).
+const FENCE = { tagName: 'DIV', className: 'language-vega-lite extra', selector: 'div[class*="language-vega-lite"]' }
+const EXAMPLE = { tagName: 'PRE', className: '', selector: 'pre:has(> code.language-vega-lite)' }
+
+function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"point"}', form = FENCE } = {}) {
   const nodes = [], frames = [], timers = [], embeds = [], routes = []
   const page = { children: nodes, insertBefore(note, wrapper) {
     note.classList.node = note
@@ -33,7 +39,7 @@ function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"p
     }
   }
   function addFence(text = json) {
-    const wrapper = element('language-vega-lite extra')
+    const wrapper = Object.assign(element(), form)
     wrapper.classList.node = wrapper
     wrapper.isConnected = true
     // innerHTML is deliberately not the JSON: Shiki supplies styled spans.
@@ -55,7 +61,7 @@ function fixture({ aov = true, vega = true, controls = false, json = '{"mark":"p
   const document = {
     createElement: tag => Object.assign(element(), { tagName: tag.toUpperCase() }),
     getElementById: id => nodes.flatMap(descendants).find(node => node.id === id),
-    querySelectorAll: () => nodes.filter(node => node.isConnected && node.className.includes('language-vega-lite')),
+    querySelectorAll: selectors => nodes.filter(node => node.isConnected && selectors.split(', ').includes(node.selector)),
   }
   const runtime = { embed(id, spec, options) {
     embeds.push({ id, spec, options })
@@ -91,8 +97,8 @@ function paragraph(text, more) {
   return { tagName: 'P', className: '', hidden: false, childNodes, textContent: text + (more ?? ''),
     cloneNode(deep) { return { ...this, copy: true, childNodes: deep ? childNodes : [] } } }
 }
-function captioned(following) {
-  const f = fixture({ aov: false })
+function captioned(following, form) {
+  const f = fixture({ aov: false, form })
   f.wrapper.nextElementSibling = following
   f.nodes.push(following)
   f.context.AoV = f.runtime
@@ -117,6 +123,18 @@ test("a plot sits in AoV's scrolling frame, so a wide figure cannot widen the pa
   assert.equal(frame.className, 'aov-plot-area')
   assert.equal(frame.children[0].id, f.embeds[0].id)
   assert.equal(rest.length, 0)
+})
+
+test('the result of an `@example` block is drawn and captioned like a fence', () => {
+  const caption = paragraph('Counts from this run')
+  const f = captioned(caption, EXAMPLE)
+  assert.equal(f.embeds.length, 1)
+  assert.equal(f.wrapper.isConnected, false)
+  assert.equal(f.nodes[0].tagName, 'FIGURE')
+  assert.equal(f.nodes[0].attributes['data-aov-description'], 'Counts from this run')
+  assert.equal(caption.hidden, true)
+  f.navigate()
+  assert.equal(f.embeds.length, 1)
 })
 
 test('the italic paragraph after a fence captions the figure and names its chart', () => {

@@ -128,6 +128,9 @@ page load, as a `<figure>` with `caption` as its `<figcaption>`. The caption is
 the italic paragraph after the block, so a figure written by hand in Markdown
 gets one the same way.
 
+It can be the result of an `@eval` block, which shows only the figure, or of an
+`@example` block, which shows the code too.
+
 A screen reader announces the chart by the specification's `description`, or
 else by the caption. A figure without either is announced only as a plot.
 

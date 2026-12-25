@@ -243,7 +243,9 @@ end
             @test occursin("SAMPLER_CALLS=0", log)
             html = read(joinpath(build, "index.html"), String)
             @test occursin("theta[1]", html) && occursin("95 % interval", html)
-            @test occursin("language-vega-lite", html)
+            @test count("language-vega-lite", html) == 2
+            # What docsfits-figure.ts selects for a figure that ends an `@example` block.
+            @test occursin(r"<pre><code class=\"language-vega-lite\">[^<]*</code></pre>\s*<p><em>Points from this page</em></p>", html)
             @test occursin(fit.key, html) && occursin("toy normal draws (version 1)", html)
             @test isdir(cache)   # the summary landed in the docs side's own, initially empty, cache
 

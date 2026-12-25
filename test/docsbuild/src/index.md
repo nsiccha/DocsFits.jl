@@ -11,6 +11,12 @@ Main.DocsFits.fit_figure(Main.FIT, :ppc; caption="Posterior predictive bands") d
 end
 ```
 
+```@example
+using AlgebraOfVega, DocsFits
+points = (; x=[1, 2, 3], y=[2, 1, 3])
+fit_figure(data(points) * mapping(:x, :y) * visual(Scatter); caption="Points from this page")
+```
+
 ```@eval
 Main.DocsFits.receipt_table(Main.FIT)
 ```

@@ -10,6 +10,11 @@ declare const AoV: { embed(id: string, spec: any, options: any): Promise<any> }
 
 let nextFigure = 0
 
+// A figure is on the page in one of two forms. VitePress turns a Markdown fence
+// into its own div. An `@example` result arrives as the HTML Julia's Markdown
+// writes, a bare pre, because DocumenterVitepress prefers HTML to Markdown there.
+const FIGURES = 'div[class*="language-vega-lite"], pre:has(> code.language-vega-lite)'
+
 // The caption is the paragraph right after the fence if it is all italic, which
 // is how vega_figure writes one.
 function captionAfter(wrapper: HTMLElement): HTMLElement | undefined {
@@ -75,7 +80,7 @@ function renderOne(wrapper: HTMLElement) {
 
 function waitForRuntime(attempt = 0) {
   if (typeof AoV !== 'undefined' && typeof vegaEmbed !== 'undefined') {
-    document.querySelectorAll<HTMLElement>('div[class*="language-vega-lite"]').forEach(renderOne)
+    document.querySelectorAll<HTMLElement>(FIGURES).forEach(renderOne)
     return
   }
   if (attempt > 50) return // About five seconds; keep the specs if loading fails.
