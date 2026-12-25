@@ -6780,55 +6780,6 @@ window.AoV = window.AoV || {
         return vg;
     },
 
-    // --- Each facet cell knows its own size ---
-    // On a category axis the figure unlinks (`linkxaxes`/`linkyaxes=:none`)
-    // and gives no size, a facet cell is as high (or wide) as its own
-    // categories need. Vega-Lite writes that size as an expression over the
-    // cell's facet row, `bandspace(datum["distinct_<field>"], …) * child_y_step`,
-    // which holds for the cell's own `height` alone. It uses the same text
-    // inside the cell, where `datum` is another row or none, and elsewhere the
-    // name `child_height`, which it does not define for such a figure. The
-    // overlay of a nearest-point selection (`hover_nearest`) then failed with
-    // "datum is not defined", and a layer without a y with "Unrecognized
-    // signal name", so that the whole figure stayed blank; a brush had no
-    // bounds. Each such cell now defines `child_height` (`child_width`) itself
-    // and reads it wherever the size stood. It counts the categories of the
-    // cell's own scale, as Vega-Lite does without a facet: Vega's `parent`,
-    // the facet row, keeps its first count when rows are added.
-    // LOCKSTEP: `_facet_cell_size_patch!` (src/facet_cell_size.jl), for files.
-    /* standalone */ _facetCellSize: function(vg) {
-        var SIZE = /^bandspace\(datum\["(?:[^"\\]|\\.)*"\](, .*\) \* (\w+_)([xy])_step)$/;
-        (function walk(group) {
-            (group.marks || []).forEach(function(cell) {
-                if (cell.type !== 'group') return;
-                var update = (cell.from && cell.from.facet && cell.encode && cell.encode.update) || {};
-                ['width', 'height'].forEach(function(dim) {
-                    var size = update[dim] && update[dim].signal, m = typeof size === 'string' && SIZE.exec(size);
-                    if (!m) return;
-                    var step = m[2] + m[3] + '_step', name = m[2] + dim, used = false;
-                    var named = new RegExp('\\b' + name + '\\b');
-                    var scale = (cell.scales || []).filter(function(s) {
-                        return s.range && s.range.step && s.range.step.signal === step;
-                    })[0];
-                    if (!scale || (cell.signals || []).some(function(s) { return s.name === name; })) return;
-                    (function read(node) {
-                        Object.keys(node).forEach(function(k) {
-                            var v = node[k];
-                            if (typeof v === 'string') {
-                                if (v.indexOf(size) !== -1) v = node[k] = v.split(size).join(name);
-                                used = used || named.test(v);
-                            } else if (v && typeof v === 'object') read(v);
-                        });
-                    })([cell.signals, cell.scales, cell.axes, cell.legends, cell.title, cell.marks]);
-                    if (used) cell.signals = [{name: name,
-                        update: 'bandspace(domain(' + JSON.stringify(scale.name) + ').length' + m[1]}].concat(cell.signals || []);
-                });
-                walk(cell);
-            });
-        })(vg || {});
-        return vg;
-    } /* end standalone */,
-
     // --- Each facet cell zooms its own unlinked axes ---
     // Vega-Lite computes AoV's automatic pan/zoom (`grid`, or a composition
     // panel's `grid_p<k>`) inside each facet cell, from that cell's own
@@ -7241,7 +7192,6 @@ window.AoV = window.AoV || {
                 self._tickRulePatch(vg);
                 if (self._zeroLineOn(spec)) self._zeroLinePatch(vg);
             }
-            self._facetCellSize(vg);
             self._panZoomClip(vg);
             self._mapWheelPatch(vg);
             self._facetCellZoom(vg);
@@ -8198,9 +8148,26 @@ window.AoV = window.AoV || {
             if (keep) return;
             titled.forEach(function(e) { delete e.axis.title; });
             delete labels[ch];
+            if (Object.keys(labels).every(function(c) { return labels[c].field !== L.field; })) self._showPanelHeader(spec, L.field);
         });
         if (!Object.keys(labels).length) delete spec._aov.panelLabels;
         return spec;
+    },
+    // Show the heading of the facet on `field` again, which was hidden while
+    // each panel's axis said it (`_hide_panel_header!`, src/panel_labels.jl).
+    _showPanelHeader: function(spec, field) {
+        var self = this;
+        [spec].concat(spec.hconcat || []).forEach(function(view) {
+            var f = view && view.facet;
+            [f, f && f.row, f && f.column].forEach(function(def) {
+                var h = def && def.header;
+                if (!h || h.title !== null || self._fieldName(def.field) !== field) return;
+                if (h.labels === false) delete h.labels;
+                else if (h.labelExpr === "''") ['labelExpr', 'labelFontSize', 'labelPadding'].forEach(function(k) { delete h[k]; });
+                else return;
+                delete h.title;
+            });
+        });
     },
     // The facet fields of a spec: its facet operator's or facet encodings',
     // and each per-column-Y child's.
@@ -12815,6 +12782,18 @@ window.AoV = window.AoV || {
         // Picker labels, for legend, axis and facet header titles.
         var _titles = mapping._comboTitles || {};
         function _fieldTitle(f) { var name = self._fieldName(f); return _titles[name] || name; }
+        // The facet definition for `field` on a channel authored as `authored`.
+        // The field the figure was authored with keeps its definition: header
+        // settings (`header: null` too), title and panel order. Another field
+        // takes its picker label and the defaults. The picker gives every
+        // combination on a channel one name (`__aov_row`), so a combination
+        // is the authored one when it joins the authored fields.
+        function _facetDef(authored, field) {
+            var name = self._fieldName(field), parts = (mapping._comboFields || {})[name];
+            if (authored && authored.field === field &&
+                (!parts || JSON.stringify(parts) === JSON.stringify((mapping._authoredCombos || {})[name]))) return authored;
+            return {field: field, type: 'nominal', title: _fieldTitle(field)};
+        }
         function _inferType(v) {
             if (typeof v === 'number') return 'quantitative';
             if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)) return 'temporal';
@@ -13014,10 +12993,14 @@ window.AoV = window.AoV || {
             }
             if (!stackC && 'row' in mapping) {
                 var rfC = mapping.row;
+                // The authored rows stand beside the first column's headings
+                // only (`header: null` in the others): the lowering filled
+                // each column's missing rows. A field the reader picks has no
+                // such fill, so every column keeps its own headings.
                 spec.hconcat.forEach(function(child) {
                     if (!child || !child.facet) return;
                     if (rfC) {
-                        child.facet.row = {field: rfC, type: 'nominal', title: _fieldTitle(rfC)};
+                        child.facet.row = _facetDef(child.facet.row, rfC);
                     } else {
                         delete child.facet.row;
                     }
@@ -13074,6 +13057,9 @@ window.AoV = window.AoV || {
             });
         }
         _migrateEncodingFacets();
+        // Read before any channel changes: a recolour can rebuild the layers.
+        var spanned = ['x', 'y'].map(function(axis) { return [axis, _spanDef(axis)]; })
+            .filter(function(s) { return _spansTitle(s[0], s[1]); });
 
         // Color remapping
         if ('color' in mapping) {
@@ -13335,6 +13321,33 @@ window.AoV = window.AoV || {
             layers = spec.layer || [spec];
         }
 
+        // One axis title for all panels is the title of a facet header, and the
+        // panels' axes go untitled (`_span_axis_title!`, src/panel_labels.jl):
+        // the x title below the columns (or a wrap), the y title left of the
+        // rows. Where a pick moves that facet or that axis, each panel's axis
+        // takes its own title again.
+        function _spanDef(axis) {
+            var f = spec.facet;
+            return f && (axis === 'y' ? f.row : f.field !== undefined ? f : f.column);
+        }
+        function _spansTitle(axis, def) {
+            if (!def || !def.header || def.header.titleOrient !== (axis === 'x' ? 'bottom' : 'left')) return false;
+            var titles = [];
+            self._eachEncoding(spec.spec, axis, function(e) {
+                if (e.field === undefined) return;
+                titles.push(e.axis && e.axis.title === null ? (e.title === undefined ? self._fieldName(e.field) : e.title) : null);
+            });
+            return titles.length > 0 && titles.every(function(t) { return t === def.title; });
+        }
+        function _unspanTitles() {
+            spanned.forEach(function(s) {
+                var axis = s[0], def = s[1];
+                if (_spanDef(axis) === def && _spansTitle(axis, def)) return;
+                def.title = null;
+                self._eachEncoding(spec, axis, function(e) { if (e.axis && e.axis.title === null) delete e.axis.title; });
+            });
+        }
+
         // Row and column facets. Either takes the place of a wrap (`layout=`),
         // as `layers_to_vl` has it; with neither, the authored wrap stays.
         ['row', 'column'].forEach(function(ch) {
@@ -13343,7 +13356,7 @@ window.AoV = window.AoV || {
             if (field) {
                 wrapFaceted();
                 if (spec.facet.field !== undefined) { spec.facet = {}; delete spec.columns; }
-                spec.facet[ch] = {field: field, type: 'nominal', title: _fieldTitle(field)};
+                spec.facet[ch] = _facetDef(spec.facet[ch], field);
             } else if (spec.facet) {
                 delete spec.facet[ch];
                 unwrapFaceted();
@@ -13368,6 +13381,7 @@ window.AoV = window.AoV || {
         if (_refit(split, layers, spec.facet)) layers = (isFaceted ? spec.spec : spec).layer;
         _remapAxis('x', layers);
         _remapAxis('y', layers);
+        _unspanTitles();
 
         // Re-broadcast cross-source layers after row/column mutations
         // (color mutations need no broadcast — see _broadcastCrossSource).
