@@ -10727,7 +10727,10 @@ window.AoV = window.AoV || {
     // vega-embed compiled, in the order of its sources:
     // [{name, tags: {<__src value>: drawsValues}, untagged: drawsValues}, ...],
     // where `tags` holds the sources that marks filter the dataset to and
-    // `untagged` is for marks that read all of it. A dataset no mark reads is
+    // `untagged` is for marks that read all of it. `tagPlots` and `plots` say
+    // which plots of a concatenation those marks are in, by the name Vega-Lite
+    // gives each (`concat_0`, `concat_1_concat_0`, …; '' for a figure of one
+    // plot), which `_columnFacts` finds in the spec. A dataset no mark reads is
     // not there, such as the geometry a layer looks up by key. Vega scopes its
     // dataset names by group, so a facet's cells can reuse an outer `data_0`:
     // each name resolves to its root where it is defined. A fit drawn
@@ -10736,7 +10739,20 @@ window.AoV = window.AoV || {
         var result = this._results[id], vg = result && result.vgSpec;
         if (!vg) return null;
         var drawn = {}, self = this;
-        (function walk(group, outer) {
+        var note = function(name, tag, plot, values, shown) {
+            var d = drawn[name] = drawn[name] || {name: name, tags: {}, untagged: false, shownTags: {}, shown: false,
+                tagPlots: {}, plots: {}};
+            if (tag === undefined) {
+                d.untagged = d.untagged || values;
+                d.shown = d.shown || shown;
+                d.plots[plot] = 1;
+            } else {
+                d.tags[tag] = d.tags[tag] || values;
+                d.shownTags[tag] = d.shownTags[tag] || shown;
+                (d.tagPlots[tag] = d.tagPlots[tag] || {})[plot] = 1;
+            }
+        };
+        (function walk(group, outer, plot) {
             var scope = Object.create(outer);
             (group.data || []).forEach(function(d) {
                 var up = d.source ? scope[d.source] : {root: d.name};
@@ -10756,23 +10772,14 @@ window.AoV = window.AoV || {
                         cells = Object.create(scope);
                         cells[from.facet.name] = scope[from.facet.data];
                     }
-                    walk(m, cells);
+                    var beside = /^((?:concat_[0-9]+_)*concat_[0-9]+)_group$/.exec(m.name || '');
+                    walk(m, cells, beside ? beside[1] : plot);
                     return;
                 }
                 var source = from.data && scope[from.data];
-                if (!source) return;
-                var d = drawn[source.root] = drawn[source.root] ||
-                    {name: source.root, tags: {}, untagged: false, shownTags: {}, shown: false};
-                var values = self._markDrawsValues(m), shown = !self._isContextStyle(m.style);
-                if (source.tag === undefined) {
-                    d.untagged = d.untagged || values;
-                    d.shown = d.shown || shown;
-                } else {
-                    d.tags[source.tag] = d.tags[source.tag] || values;
-                    d.shownTags[source.tag] = d.shownTags[source.tag] || shown;
-                }
+                if (source) note(source.root, source.tag, plot, self._markDrawsValues(m), !self._isContextStyle(m.style));
             });
-        })(vg, {});
+        })(vg, {}, '');
         var spec = (this._cur[id] || {}).spec;
         this._fitLines(spec).forEach(function(l) {
             var fit = l._aovFit, name = fit.data ? fit.data.name : self._topDataset(spec), tag;
@@ -10780,55 +10787,131 @@ window.AoV = window.AoV || {
                 var m = self._LAYER_FILTER.exec(t.filter || '');
                 if (m) tag = m[1];
             });
-            if (self._isContextStyle(l.mark.style)) return;
-            var d = drawn[name] = drawn[name] || {name: name, tags: {}, untagged: false, shownTags: {}, shown: false};
-            if (tag === undefined) d.untagged = d.shown = true;
-            else d.tags[tag] = d.shownTags[tag] = true;
+            if (!self._isContextStyle(l.mark.style)) note(name, tag, self._plotOf(spec, l, ''), true, true);
         });
         return (vg.data || []).filter(function(d) { return !d.source && drawn[d.name]; })
             .map(function(d) { return drawn[d.name]; });
     },
 
+    // The plots a view puts beside each other, [{view, plot}, …], under the names
+    // Vega-Lite gives them inside the plot `plot` ('' for the figure itself).
+    _plotsBeside: function(view, plot) {
+        return [].concat(view.hconcat || [], view.vconcat || [], view.concat || []).map(function(kid, k) {
+            return {view: kid, plot: (plot ? plot + '_' : '') + 'concat_' + k};
+        });
+    },
+    // The plot of `view` that holds the layer `l`, or undefined.
+    _plotOf: function(view, l, plot) {
+        if (view === l) return plot;
+        if (!view || typeof view !== 'object') return undefined;
+        var inside = [].concat(view.layer || [], view.spec || []).map(function(v) { return {view: v, plot: plot}; })
+            .concat(this._plotsBeside(view, plot));
+        for (var i = 0; i < inside.length; i++) {
+            var found = this._plotOf(inside[i].view, l, inside[i].plot);
+            if (found !== undefined) return found;
+        }
+        return undefined;
+    },
+
+    // `name`, or with `sep` and a number after it when it is in `taken`, the
+    // set of the names given so far.
+    _uniqueName: function(name, taken, sep) {
+        var own = name;
+        for (var n = 2; taken[own]; n++) own = name + sep + n;
+        taken[own] = 1;
+        return own;
+    },
+
+    // Every table the marks of a plot draw, a merged dataset's sources apart
+    // (`_splitBySource`), in the order they are numbered, or null when no mark
+    // draws one. Each has a `label` no other table of the figure has. A table
+    // without a name of its own is numbered through the whole figure, `_s1`,
+    // `_s2`, …: Julia numbers the sources of a merged dataset from `_s1` in each
+    // plot (`_facet_source!`, src/analyses.jl), so those of a second plot count
+    // on from the first plot's (snag side-by-side-plo-e4adf7d9, decision
+    // `01gjdnx`). A table counts while it has no rows, so `AoV.updateData`
+    // changes no label. Besides:
+    // - `names`: every name a page can call the table by (`_groupHeading`,
+    //   `_columnChoice`), the label first: a named table's number, and, for a
+    //   table that counts on, its number within its own plot, under which the
+    //   page knew it before;
+    // - `tag`: its source in a merged dataset, else null;
+    // - `plots`: the plots that draw it (`_drawnDatasets`);
+    // - `values`, `shown`: whether a mark draws values from it, or draws it as
+    //   more than context;
+    // - `before`: the tables listed before it, whose words its own may not
+    //   repeat (`_groupWords`).
+    // LOCKSTEP: `_figure_tables` (src/plot_summary_table.jl).
+    _figureTables: function(id) {
+        var view = this.views[id], drawn = view && this._drawnDatasets(id);
+        if (!drawn || !drawn.length) return null;
+        var self = this, tables = [], taken = Object.create(null), before = 0, within = {};
+        drawn.forEach(function(d, i) {
+            var parts = self._splitBySource(self._selectFiltered(id, self._withoutPads(view.data(d.name))));
+            var tags = Object.keys(d.tags), given = self._givenTableName(d.name);
+            if (tags.length) parts = parts.filter(function(g) { return g.label !== null || g.rows.length; });
+            tags.forEach(function(tag) {
+                if (!parts.some(function(g) { return g.label === tag; })) parts.push({label: tag, rows: [], sources: []});
+            });
+            // Each part's place in its dataset: a source's own number, and the
+            // next free ones for the others.
+            var numberOf = function(g) { var m = /^_s([0-9]+)$/.exec(g.label || ''); return m ? +m[1] : 0; };
+            var last = Math.max.apply(null, parts.map(numberOf));
+            parts.forEach(function(g) { g.numbered = numberOf(g) > 0; g.place = numberOf(g) || ++last; });
+            parts.sort(function(a, b) { return a.place - b.place; });
+            var all = Object.keys(Object.assign.apply(null, [{}, d.plots].concat(tags.map(function(t) { return d.tagPlots[t]; }))));
+            var plot = all.sort().join(' '), inPlot = within[plot] || 0;
+            parts.forEach(function(g) {
+                var number = '_s' + (before + g.place), tag = g.label;
+                var label = self._uniqueName(tag !== null && !g.numbered ? tag : tag === null && given ? d.name : number, taken, ' ');
+                var names = [label];
+                if (tag !== null && !g.numbered) names.push(tag);
+                else {
+                    names.push(number);
+                    if (number !== (tag || '_s' + (i + 1))) names.push(tag || '_s' + (inPlot + g.place));
+                }
+                tables.push({label: label, names: names.filter(function(n, k) { return names.indexOf(n) === k; }), tag: tag,
+                    rows: g.rows, sources: g.sources, dataset: d.name,
+                    plots: Object.keys(Object.assign({}, d.plots, tag !== null && d.tagPlots[tag])),
+                    values: d.untagged || (tag !== null && !!d.tags[tag]),
+                    shown: d.shown || (tag !== null && !!d.shownTags[tag])});
+            });
+            before += last;
+            within[plot] = inPlot + last;
+        });
+        var listed = tables.some(function(t) { return t.values; }) ? 'values' : 'shown', earlier = [];
+        tables.forEach(function(t) {
+            t.before = earlier.slice();
+            if (t[listed]) earlier.push({label: t.label, names: t.names});
+        });
+        return tables;
+    },
+
     // The rows a plot's CSV download and data preview give, [{label, rows}, ...]:
-    // one group per dataset that draws values, a merged dataset's sources apart
-    // (`_splitBySource`). A figure that draws no values, such as a plain outline
-    // map, gives what it draws. A layer marked as context
-    // (`config(data_export=false)`) is given in neither case, so a figure of
-    // nothing but context gives no rows; it keeps its place, so the `_sN` of
-    // the tables after it do not depend on the mark. With several datasets, a table the page named
-    // (`data(rows; name)`, the name `AoV.updateData` fills) is labelled by that
-    // name, and the others as a merged dataset's would be, `_s1`, `_s2`, … in
-    // layer order, so `layer_labels` reads the same on a faceted figure and on
-    // one without facets. A named table also keeps its place as `position`, so
-    // a `layer_labels` entry keyed `_s2` still finds it (`_groupHeading`).
+    // one group per table that draws values (`_figureTables`). A figure that draws
+    // no values, such as a plain outline map, gives what it draws. A layer marked
+    // as context (`config(data_export=false)`) is given in neither case, so a
+    // figure of nothing but context gives no rows; it keeps its place, so the
+    // `_sN` of the tables after it do not depend on the mark. With several tables,
+    // one the page named (`data(rows; name)`, the name `AoV.updateData` fills) is
+    // labelled by that name, and the others `_s1`, `_s2`, … in layer order, so
+    // `layer_labels` reads the same on a faceted figure and on one without facets.
+    // A named table also keeps its place, so a `layer_labels` entry keyed `_s2`
+    // still finds it (`_groupWords`).
     _plotGroups: function(id) {
-        var view = this.views[id];
-        if (!view) return null;
-        var self = this, drawn = this._drawnDatasets(id);
-        if (!drawn || !drawn.length) {
+        if (!this.views[id]) return null;
+        var tables = this._figureTables(id);
+        if (!tables) {
             var rows = this._selectFiltered(id, this._plotData(id));
             return rows && this._splitBySource(rows);
         }
-        var nonEmpty = function(g) { return g.rows.length > 0; };
-        var all = [], values = [];
-        drawn.forEach(function(d, i) {
-            self._splitBySource(self._selectFiltered(id, self._withoutPads(view.data(d.name)))).forEach(function(g) {
-                var group = {label: g.label, rows: g.rows, sources: g.sources, place: i + 1, dataset: d.name};
-                if (d.shown || (g.label !== null && d.shownTags[g.label])) all.push(group);
-                if (d.untagged || (g.label !== null && d.tags[g.label])) values.push(group);
-            });
-        });
-        var groups = values.filter(nonEmpty);
-        if (!groups.length) groups = all.filter(nonEmpty);
+        var given = function(kind) { return tables.filter(function(t) { return t[kind] && t.rows.length > 0; }); };
+        var groups = given('values');
+        if (!groups.length) groups = given('shown');
         if (!groups.length) return [{label: null, rows: [], sources: []}];
-        return groups.map(function(g) {
-            var position = '_s' + g.place, given = self._givenTableName(g.dataset);
-            // Every name a page can call the table by (`_columnChoice`).
-            var names = g.label !== null ? [g.label] : given ? [g.dataset, position] : [position];
-            if (g.label !== null || groups.length < 2) return {label: g.label, names: names, rows: g.rows, sources: g.sources};
-            return given ? {label: g.dataset, position: position, names: names, rows: g.rows, sources: g.sources} :
-                {label: position, names: names, rows: g.rows, sources: g.sources};
-        });
+        // An only table needs no name, unless its dataset holds a tag for it.
+        if (groups.length === 1 && groups[0].tag === null) groups[0].label = null;
+        return groups;
     },
 
     // Whether a dataset's name is one a page gave its table (`data(rows; name)`)
@@ -10839,14 +10922,24 @@ window.AoV = window.AoV || {
         return typeof name === 'string' && !/^(source|data)_[0-9]+$/.test(name) && name.indexOf('aov_') !== 0;
     },
 
-    // The words a dataset of `_plotGroups` is headed with, in its "⬇ CSV · …"
-    // entry, its file name and the data preview: its `layer_labels` entry,
-    // keyed by its label (a table's name, a merged source or `_s1`, `_s2`, …)
-    // or, for a named table, by its place too, else the label itself.
+    // The words a table of `_plotGroups` is headed with, in its "⬇ CSV · …"
+    // entry and the data preview: its `layer_labels` entry, keyed by the first of
+    // its `names` that has one, else its label. A table that would read as one
+    // before it does gets a number: "Prediction", "Prediction 2".
     _groupHeading: function(g, labels) {
-        if (g.label === null) return null;
-        labels = labels || {};
-        return labels[g.label] || (g.position && labels[g.position]) || g.label;
+        return g.label === null ? null : this._groupWords(g, labels, ' ', String);
+    },
+    // The same words as part of a file name, numbered apart once written so.
+    _groupFile: function(g, labels) {
+        return this._groupWords(g, labels, '_', function(w) { return w.replace(/[^A-Za-z0-9_-]+/g, '_'); });
+    },
+    _groupWords: function(g, labels, sep, write) {
+        var self = this, taken = Object.create(null), words;
+        (g.before || []).concat([g]).forEach(function(t) {
+            var name = labels && (t.names || [t.label]).filter(function(n) { return labels[n]; })[0];
+            words = self._uniqueName(write(name ? labels[name] : t.label), taken, sep);
+        });
+        return words;
     },
 
     // Split rows by a discriminator column (e.g. "__src" for multi-source layered specs).
@@ -11006,9 +11099,9 @@ window.AoV = window.AoV || {
     },
 
     // Public: download the plot's data as CSV (`_plotGroups`). With `part`, the
-    // label of one of its datasets (a table's name, `_s1`, `_s2`, … or a merged
-    // dataset's source, as a CSV entry carries it), that dataset's file only;
-    // without it, one file per dataset, as before.
+    // label of one of its tables (its name, or `_s1`, `_s2`, … through the whole
+    // figure, as a CSV entry carries it), that table's file only;
+    // without it, one file per table, as before.
     // labels: optional {srcValue: humanLabel} override map.
     downloadPlotData: function(id, filenameBase, labels, part) {
         filenameBase = filenameBase || id;
@@ -11022,7 +11115,7 @@ window.AoV = window.AoV || {
         }
         var self = this;
         groups.forEach(function(g) {
-            var label = g.label === null ? '' : '_' + self._groupHeading(g, labels).replace(/[^A-Za-z0-9_-]+/g, '_');
+            var label = g.label === null ? '' : '_' + self._groupFile(g, labels);
             var fname = filenameBase + label + '.csv';
             self._triggerDownload(self._rowsToCsv(g.rows), fname);
         });
@@ -11452,11 +11545,12 @@ window.AoV = window.AoV || {
     // data's column names. All of it is read off the spec the plot is drawn
     // from, so a channel pick and `update_spec` change the tables too.
 
-    // What the tables of plot `id` need of its figure.
-    _tableFigure: function(id) {
+    // What the tables of plot `id` need of its figure. With `g`, a table of
+    // `_figureTables`, its columns read as the plots that draw it say.
+    _tableFigure: function(id, g) {
         var view = this.views[id], cur = this._cur[id], spec = (cur && cur.spec) || this._origSpecs[id];
         var loc = view && view.locale ? view.locale() : null, made = {};
-        return {view: view, loc: loc, facts: this._columnFacts(spec), meta: (spec && spec._aovSummary) || {},
+        return {view: view, loc: loc, facts: this._columnFacts(spec, g && g.plots), meta: (spec && spec._aovSummary) || {},
             words: this._compactWords(spec),
             fmt: function(f) {
                 return made[f] || (made[f] = loc && loc.format ? loc.format(f) : function(v) { return String(v); });
@@ -11475,10 +11569,17 @@ window.AoV = window.AoV || {
     // through a computed column). `value` is the label of a summary's estimate, which
     // an interval mark carries on its lower bound: such a channel, paired with
     // an unlabelled `x2`/`y2`, names the interval and not the bound's column.
+    // With `plots` (`_drawnDatasets`), only what these plots of a concatenation
+    // say: the same column can be another quantity in the plot beside them. The
+    // panels of a stack that share their x axis (`vconcat`, a row facet with a y
+    // scale per panel) write its title once, so the columns they draw on it
+    // (`x`) take it from one another.
     // LOCKSTEP: `_column_facts` (src/plot_summary_table.jl).
-    _columnFacts: function(spec) {
+    _columnFacts: function(spec, plots) {
         var self = this, map = function() { return Object.create(null); };
-        var facts = {titles: map(), tips: map(), axes: map(), types: map(), orders: map(), drawn: map(), value: null};
+        var facts = {titles: map(), tips: map(), axes: map(), types: map(), orders: map(), drawn: map(), x: map(), value: null};
+        var found = false, stacked = [];
+        if (plots && plots.indexOf('') !== -1) plots = null;
         var axisOrders = map();
         var lower = map(), transforms = [];
         (((spec || {})._aovSummary || {}).bands || []).forEach(function(b) { lower[b[0]] = 1; });
@@ -11506,10 +11607,11 @@ window.AoV = window.AoV || {
                 if (bound && facts.value === null) facts.value = words(def.title);
                 return;
             }
+            if (ch === 'x') facts.x[name] = 1;
             note(facts.titles, name, def.title);
             ['axis', 'legend', 'header'].forEach(function(k) { if (def[k]) note(facts.axes, name, def[k].title); });
         };
-        (function visit(view) {
+        (function visit(view, plot) {
             if (!view || typeof view !== 'object') return;
             var facet = view.facet, enc = view.encoding || {};
             if (facet && typeof facet.field === 'string') channel({}, 'facet', facet);
@@ -11524,8 +11626,26 @@ window.AoV = window.AoV || {
                 });
             });
             if (Array.isArray(view.transform)) transforms = transforms.concat(view.transform);
-            ['layer', 'spec', 'hconcat', 'vconcat', 'concat'].forEach(function(k) { [].concat(view[k] || []).forEach(visit); });
-        })(spec);
+            [].concat(view.layer || [], view.spec || []).forEach(function(v) { visit(v, plot); });
+            var oneX = view.vconcat && ((view.resolve || {}).scale || {}).x === 'shared';
+            self._plotsBeside(view, plot).forEach(function(kid) {
+                var inside = !plots || plots.some(function(p) {
+                    return p === kid.plot || p.indexOf(kid.plot + '_concat_') === 0 || kid.plot.indexOf(p + '_concat_') === 0;
+                });
+                if (inside) { found = true; visit(kid.view, kid.plot); }
+                else if (oneX) stacked.push(kid.view);
+            });
+        })(spec, '');
+        // A plot the spec does not hold under that name reads as the figure does.
+        if (plots && !found) return this._columnFacts(spec);
+        stacked.forEach(function(view) {
+            var other = self._columnFacts(view);
+            Object.keys(facts.x).forEach(function(name) {
+                if (!other.x[name]) return;
+                note(facts.titles, name, other.titles[name]);
+                note(facts.axes, name, other.axes[name]);
+            });
+        });
         // Panels with a y scale each are a sequence of views (`_panel_order`, src/to_vegalite.jl).
         var panelOrder = ((spec || {})._aov || {}).panelOrder || {};
         Object.keys(panelOrder).forEach(function(n) { if (!facts.orders[n]) facts.orders[n] = {list: panelOrder[n]}; });
@@ -11827,10 +11947,10 @@ window.AoV = window.AoV || {
     // A table's heading, above it: `_groupHeading`. A figure's only table
     // needs none, so a merged dataset's own `_s1` is not shown there.
     _addTableHeading: function(container, groups, g, labels) {
-        var own = groups.length === 1 && /^_s\d+$/.test(g.label || '') && !labels[g.label];
-        if (g.label === null || own) return;
+        var words = this._groupHeading(g, labels);
+        if (words === null || (groups.length === 1 && words === g.label && /^_s\d+$/.test(words))) return;
         var h = document.createElement('h6');
-        h.textContent = this._groupHeading(g, labels);
+        h.textContent = words;
         h.style.margin = '0.5rem 0 0.25rem';
         container.appendChild(h);
     },
@@ -11857,7 +11977,7 @@ window.AoV = window.AoV || {
         var self = this, fig = this._tableFigure(id), text = this._texts(container);
         groups.forEach(function(g) {
             self._addTableHeading(container, groups, g, labels);
-            container.appendChild(self._rawTable(id, g, fig, columns, container, text));
+            container.appendChild(self._rawTable(id, g, self._tableFigure(id, g), columns, container, text));
         });
         this._warnColumns(id, columns, groups, fig);
         this._frameTables(container);
@@ -12193,8 +12313,9 @@ window.AoV = window.AoV || {
         }
         container.innerHTML = '';
         var labels = opts.labels || {};
-        var self = this, fig = this._tableFigure(id);
+        var self = this;
         groups.forEach(function(g) {
+            var fig = self._tableFigure(id, g);
             self._addTableHeading(container, groups, g, labels);
             var built = self._buildPrettyRows(g.rows, opts, text, fig, self._columnChoice(opts.table_columns, g));
             if (!built) {
@@ -12211,7 +12332,7 @@ window.AoV = window.AoV || {
             container.appendChild(self._buildSortableTable(built.rows, built.cols, container,
                 self._tableLink(id, built.rows, sources), built.look));
         });
-        this._warnColumns(id, opts.table_columns, this._plotGroups(id) || groups, fig);
+        this._warnColumns(id, opts.table_columns, this._plotGroups(id) || groups, this._tableFigure(id));
         this._frameTables(container);
         container.dataset.aovRendered = '1';
     },
@@ -12226,16 +12347,19 @@ window.AoV = window.AoV || {
         if (!view) return null;
         var self = this;
         var hasSummary = function(g) { return self._summaryPlan(g.rows, opts) !== null; };
-        var drawn = (this._drawnDatasets(id) || []).map(function(d) { return d.name; });
-        var listed = this._plotGroups(id).map(function(g) { return g.label; });
+        var tables = this._figureTables(id) || [], listed = this._plotGroups(id).map(function(g) { return g.label; });
         for (var i = 0; ; i++) {
-            var rows;
-            try { rows = this._selectFiltered(id, this._withoutPads(view.data('source_' + i))); } catch (e) { break; }
-            var groups = this._splitBySource(rows);
+            var name = 'source_' + i, rows;
+            try { rows = view.data(name); } catch (e) { break; }
+            var groups = tables.filter(function(t) { return t.dataset === name && t.rows.length; });
+            // A dataset no mark reads has no place among the figure's tables.
+            if (!groups.length) {
+                groups = this._splitBySource(this._selectFiltered(id, this._withoutPads(rows)));
+                groups.forEach(function(g) { g.tag = g.label; });
+            }
             if (!groups.some(hasSummary)) continue;
-            groups = groups.filter(function(g) { return g.label === null || listed.indexOf(g.label) !== -1 || hasSummary(g); });
-            var place = drawn.indexOf('source_' + i) + 1;
-            groups.forEach(function(g) { g.names = g.label !== null ? [g.label] : place ? ['_s' + place] : []; });
+            groups = groups.filter(function(g) { return g.tag === null || listed.indexOf(g.label) !== -1 || hasSummary(g); });
+            groups.forEach(function(g) { if (g.tag === null) g.label = null; });
             return groups;
         }
         return this._plotGroups(id);
