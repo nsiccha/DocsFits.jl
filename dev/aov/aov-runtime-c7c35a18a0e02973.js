@@ -660,7 +660,8 @@ window.AoV = window.AoV || {
     // fits its frame (_fitBandTexts). First of all, and in a figure the
     // runtime does not size too, category labels Vega-Lite stands upright
     // that fit level are drawn level, and such labels that stop fitting
-    // stand up again (_fitLabelAngles).
+    // stand up again (_fitLabelAngles), then row headings that no lines
+    // beside their panels hold stand level (_fitRowHeadings).
     _fitCorrection: function(id, reembed) {
         var self = window.AoV || {};
         var info = (self._computedWidths || {})[id];
@@ -668,7 +669,8 @@ window.AoV = window.AoV || {
         var drawing = el && el.querySelector('canvas.marks, svg.marks');
         if (!info) {
             if (!self._unmeasured[id] || (drawing && drawing.clientWidth)) {
-                if (self._fitLabelAngles) self._fitLabelAngles(id, function() { reembed(); });
+                var redraw = function() { reembed(); };
+                if (self._fitLabelAngles && !self._fitLabelAngles(id, redraw)) self._fitRowHeadings(id, redraw);
             }
             return;
         }
@@ -684,7 +686,8 @@ window.AoV = window.AoV || {
             return;
         }
         var corrected = self._correctedRegime && self._correctedRegime[id] === info.regime;
-        if (self._fitLabelAngles(id, function() { reembed(info.budget, true); })) return;
+        var relabel = function() { reembed(info.budget, true); };
+        if (self._fitLabelAngles(id, relabel) || self._fitRowHeadings(id, relabel)) return;
         // Authored panel widths keep their row while it fits the frame; a
         // row that runs past it reflows (_applyFitRemedy). Nothing else of
         // such a plot is ours to change.
@@ -1269,12 +1272,14 @@ window.AoV = window.AoV || {
     // A data change whose relayout keeps the drawing's size calls no resize
     // listener (_refitOnRelayout), and a figure the runtime does not size has
     // none: once the new rows are drawn, its category labels are measured
-    // again here (_fitLabelAngles). A re-embed a resize listener started for
+    // again here (_fitLabelAngles), and so are its row headings
+    // (_fitRowHeadings). A re-embed a resize listener started for
     // the same rows has already changed the layout this reads, so the two
     // never both re-embed.
     _refitLabelAngles: function(id, view) {
         var self = this;
-        if (!self._bandAxisIn((self._results[id] || {}).vgSpec)) return;
+        var drawn = (self._results[id] || {}).vgSpec;
+        if (!self._bandAxisIn(drawn) && !self._rowHeadingMarks(drawn, true)) return;
         view.runAsync().then(function() {
             var redo = self._reembeds[id];
             if (self.views[id] !== view || self._inFlight[id] || !redo) return;
@@ -1284,7 +1289,8 @@ window.AoV = window.AoV || {
                 if (info) self._deferUnmeasured(id);
                 if (info || self._unmeasured[id]) return;
             }
-            self._fitLabelAngles(id, function() { redo(info ? info.budget : undefined); });
+            var redraw = function() { redo(info ? info.budget : undefined); };
+            if (!self._fitLabelAngles(id, redraw)) self._fitRowHeadings(id, redraw);
         });
     },
 
@@ -1696,25 +1702,187 @@ window.AoV = window.AoV || {
     // `at` characters that its spaces allow (a word longer than that keeps a
     // line of its own), as even as they can be; any other title as it is.
     _wrapTitle: function(title, at) {
-        if (typeof title !== 'string' || title.length <= at || title.indexOf(' ') < 0) return title;
-        var words = title.split(' ');
-        var fill = function(limit) {
-            var out = [];
-            words.forEach(function(word) {
-                var last = out.length - 1;
-                if (last >= 0 && out[last].length + 1 + word.length <= limit) out[last] += ' ' + word;
-                else out.push(word);
-            });
-            return out;
-        };
-        var n = fill(at).length, lo = 1, hi = at;
-        // The narrowest limit that still needs no more lines evens them out.
+        return this._wrapLines(title, at, function(line) { return line.length; });
+    },
+    // The same with lines measured by `size(line)`, in its unit.
+    _wrapLines: function(text, at, size) {
+        if (typeof text !== 'string' || size(text) <= at || text.indexOf(' ') < 0) return text;
+        var lines = this._evenLines(text, this._fillLines(text, at, size).length, size);
+        return lines.length > 1 ? lines : text;
+    },
+    // The words of `text` on lines of at most `at`, each as full as it gets.
+    _fillLines: function(text, at, size) {
+        var out = [];
+        text.split(' ').forEach(function(word) {
+            var last = out.length - 1, longer = last >= 0 && out[last] + ' ' + word;
+            if (last >= 0 && size(longer) <= at) out[last] = longer;
+            else out.push(word);
+        });
+        return out;
+    },
+    // `text` on at most `n` lines, as short as they can be: filled to the
+    // narrowest limit that needs no more lines, which evens them out.
+    _evenLines: function(text, n, size) {
+        var lo = 1, hi = Math.max(1, Math.ceil(size(text)));
         while (lo < hi) {
             var mid = Math.floor((lo + hi) / 2);
-            if (fill(mid).length <= n) hi = mid; else lo = mid + 1;
+            if (this._fillLines(text, mid, size).length <= n) hi = mid; else lo = mid + 1;
         }
-        var lines = fill(lo);
-        return lines.length > 1 ? lines : title;
+        return this._fillLines(text, lo, size);
+    },
+
+    // Row headings (snag row-facet-headin-b5e7ed9f). Vega-Lite turns the
+    // heading of each row of a `row=` facet by 90 degrees and centres it on its
+    // panel, however long it is: three 42-character names beside 140 px
+    // panels ran into each other, and beside the 20 px panel of a single
+    // category every longer name did. So, in any figure the runtime draws:
+    // 1. a heading longer than its panel and the gap to the next one, with
+    //    4 px to spare, breaks at its spaces into the fewest lines that fit
+    //    there (_rowHeadingsPatch), where _breakable allows. The compiled
+    //    expression reads the panel's height, so the first drawing has it,
+    //    and rows that make the panels taller or lower break it anew;
+    // 2. where headings still run into each other (a word longer than its
+    //    panel is high) or one takes more than _TURNED_LINES lines, all of
+    //    the figure's stand level instead, on as many lines as their rows
+    //    have room for (_fitRowHeadings).
+    // The room the lines take beside the plot comes out of its width, as any
+    // other chrome's (_fitCorrection). Every word stays. A heading its author
+    // gave a `labelLimit` or an angle other than upright stays as it is, and
+    // one the author set upright only breaks. The panels a per-row Y scale
+    // stacks (Julia's `_per_row_y_vconcat!`) carry their headings as titles
+    // beside them; those count the same.
+    _TURNED_LINES: 3,
+    _rowHeadingsPatch: function(id, vg) {
+        var self = this, level = (self._fitRemedies[id] || {}).headingsLevel;
+        if (typeof vega === 'undefined' || !vega.expressionFunction || !vega.textMetrics) return;
+        if (!self._rowHeadingRegistered) {
+            vega.expressionFunction('aovRowHeading', function(text, at, item) { return self._rowHeading(text, at, item); });
+            vega.expressionFunction('aovLineHeight', function(item) { return self._lineHeight(item); });
+            vega.expressionFunction('aovTextWidth', function(text, item) {
+                return Math.max.apply(null, [].concat(text).map(self._textSize(item)));
+            });
+            self._rowHeadingRegistered = true;
+        }
+        (function walk(g) {
+            var layout = g.layout || {}, pad = layout.padding, gap = pad && typeof pad === 'object' ? pad.row : pad;
+            (g.marks || []).forEach(function(m) {
+                if (m.type !== 'group') return;
+                walk(m);
+                var t = m.title, height = m.encode && m.encode.update && m.encode.update.height;
+                if (!t || !t.text || (t.orient !== 'left' && t.orient !== 'right') || t.limit > 0 || !height) return;
+                if (m.role !== 'row-header' && m.role !== 'row-footer' && layout.columns !== 1) return;
+                if (t.angle !== undefined && Math.abs(t.angle) % 180 !== 90) return;
+                // The heading's scope reads the panel's datum as `parent`.
+                var high = height.signal !== undefined ? height.signal.replace(/\bdatum\b/g, 'parent') : height.value;
+                if (high === undefined) return;
+                var from = t.text.signal !== undefined ? t.text.signal : JSON.stringify(t.text);
+                var turned = level && t.angle === undefined;
+                var at = turned ? level.at : '(' + high + ') + ' + (typeof gap === 'number' ? gap : 0) + ' - 4';
+                var text = 'aovRowHeading(' + from + ', ' + at + ', item)';
+                m.title = Object.assign({}, t, {text: {signal: text}});
+                if (!turned) return;
+                // The lines end at the panel, as its category labels do. Vega
+                // places a title beside a panel by its width, as if it began
+                // there, and draws a text's further lines below its first.
+                var left = t.orient === 'left';
+                Object.assign(m.title, {angle: 0, baseline: 'middle', align: left ? 'right' : 'left',
+                    dx: {signal: (left ? '' : '-') + 'aovTextWidth(' + text + ', item)'},
+                    dy: {signal: 'isArray(' + text + ') ? (1 - length(' + text + ')) * aovLineHeight(item) / 2 : 0'}});
+            });
+        })(vg);
+    },
+    // A heading longer than `at` px on lines (_wrapLines), in its own font.
+    _rowHeading: function(text, at, item) {
+        return this._breakable(text) && at > 0 ? this._wrapLines(text, at, this._textSize(item)) : text;
+    },
+    // Measures a line in the font of a text item, without the item's limit.
+    _textSize: function(item) {
+        var font = {font: item.font, fontSize: item.fontSize, fontStyle: item.fontStyle,
+            fontVariant: item.fontVariant, fontWeight: item.fontWeight};
+        return function(line) { return vega.textMetrics.width(font, line); };
+    },
+    // The px between a text item's lines as Vega spaces them.
+    _lineHeight: function(item) {
+        return item.lineHeight != null ? item.lineHeight : (item.fontSize != null ? item.fontSize : 11) + 2;
+    },
+
+    // After a paint: row headings that run into each other although they are
+    // broken, or take more than _TURNED_LINES lines, stand level (step 2
+    // above). Their lines are as long as the figure's longest heading needs
+    // for as many lines as the rows leave room for, so a shorter one breaks
+    // only past that. Level headings that run into each other, because new
+    // rows brought a longer one, take longer lines. Returns whether it
+    // re-embedded (`reembed()`).
+    _fitRowHeadings: function(id, reembed) {
+        var self = this, view = self.views[id], level = (self._fitRemedies[id] || {}).headingsLevel;
+        var names = view && self._rowHeadingMarks((self._results[id] || {}).vgSpec, !!level);
+        if (!names) return false;
+        var heads = [];
+        (function walk(node, x, y) {
+            var mark = node.mark, group = mark && mark.marktype === 'group';
+            if (group) { x += node.x || 0; y += node.y || 0; }
+            if (group && names[mark.name]) (function text(n, dx, dy) {
+                var b = n.bounds;
+                if (n.mark && n.mark.role === 'title-text') {
+                    if (b && n.opacity !== 0 && [].concat(n.text).join('').trim() !== '')
+                        heads.push({item: n, row: y, high: node.height || 0,
+                            x1: dx + b.x1, x2: dx + b.x2, y1: dy + b.y1, y2: dy + b.y2});
+                    return;
+                }
+                (n.items || []).forEach(function(c) {
+                    // The heading itself, not the panel's own drawing.
+                    if (n === node && c.role !== 'title') return;
+                    var g = c.mark && c.mark.marktype === 'group';
+                    text(c, dx + (g ? c.x || 0 : 0), dy + (g ? c.y || 0 : 0));
+                });
+            })(node, x, y);
+            (node.items || []).forEach(function(child) { walk(child, x, y); });
+        })(view.scenegraph().root, 0, 0);
+        heads.sort(function(a, b) { return a.row - b.row; });
+        var misfit = false, pitch = Infinity;
+        heads.forEach(function(h, i) {
+            if (!level && Array.isArray(h.item.text) && h.item.text.length > self._TURNED_LINES) misfit = true;
+            // The next heading in the same column: charts side by side have
+            // rows of their own.
+            for (var j = i + 1, next; (next = heads[j]); j++) {
+                if (next.row - h.row < 1 || next.x1 >= h.x2 || next.x2 <= h.x1) continue;
+                pitch = Math.min(pitch, next.row - h.row);
+                if (next.y1 < h.y2 + 0.5) misfit = true;
+                return;
+            }
+        });
+        if (!misfit) return false;
+        // One row has no next one to keep clear of: its panel is the room.
+        if (pitch === Infinity) pitch = Math.max.apply(null, heads.map(function(h) { return h.high; }));
+        var at = 0;
+        heads.forEach(function(h) {
+            var text = [].concat(h.item.text).join(' '), size = self._textSize(h.item);
+            var n = Math.max(1, Math.floor((pitch - 4) / self._lineHeight(h.item)));
+            var lines = self._breakable(text) ? self._evenLines(text, n, size) : [text];
+            at = Math.max(at, Math.ceil(Math.max.apply(null, lines.map(size))));
+        });
+        if (level && at <= level.at) return false;
+        var rem = self._fitRemedies[id] = self._fitRemedies[id] || {};
+        rem.headingsLevel = {at: at};
+        // As a layout of _applyFitRemedy: sized afresh, compiled in.
+        if (self._corrections) delete self._corrections[id];
+        if (self._correctedRegime) delete self._correctedRegime[id];
+        reembed();
+        return true;
+    },
+    // The names of the group marks whose titles _rowHeadingsPatch broke and
+    // may set level (or has, with `level`), or null without one.
+    _rowHeadingMarks: function(vg, level) {
+        var names = {}, found = false;
+        (function walk(g) {
+            (g.marks || []).forEach(function(m) {
+                if (m.type !== 'group') return;
+                var t = m.title;
+                if (t && t.text && /^aovRowHeading\(/.test(t.text.signal || '') && (level || t.angle === undefined)) names[m.name] = found = true;
+                walk(m);
+            });
+        })(vg || {});
+        return found ? names : null;
     },
 
     // The compile patch for the title remedy: every horizontal axis title
@@ -6612,6 +6780,55 @@ window.AoV = window.AoV || {
         return vg;
     },
 
+    // --- Each facet cell knows its own size ---
+    // On a category axis the figure unlinks (`linkxaxes`/`linkyaxes=:none`)
+    // and gives no size, a facet cell is as high (or wide) as its own
+    // categories need. Vega-Lite writes that size as an expression over the
+    // cell's facet row, `bandspace(datum["distinct_<field>"], …) * child_y_step`,
+    // which holds for the cell's own `height` alone. It uses the same text
+    // inside the cell, where `datum` is another row or none, and elsewhere the
+    // name `child_height`, which it does not define for such a figure. The
+    // overlay of a nearest-point selection (`hover_nearest`) then failed with
+    // "datum is not defined", and a layer without a y with "Unrecognized
+    // signal name", so that the whole figure stayed blank; a brush had no
+    // bounds. Each such cell now defines `child_height` (`child_width`) itself
+    // and reads it wherever the size stood. It counts the categories of the
+    // cell's own scale, as Vega-Lite does without a facet: Vega's `parent`,
+    // the facet row, keeps its first count when rows are added.
+    // LOCKSTEP: `_facet_cell_size_patch!` (src/facet_cell_size.jl), for files.
+    /* standalone */ _facetCellSize: function(vg) {
+        var SIZE = /^bandspace\(datum\["(?:[^"\\]|\\.)*"\](, .*\) \* (\w+_)([xy])_step)$/;
+        (function walk(group) {
+            (group.marks || []).forEach(function(cell) {
+                if (cell.type !== 'group') return;
+                var update = (cell.from && cell.from.facet && cell.encode && cell.encode.update) || {};
+                ['width', 'height'].forEach(function(dim) {
+                    var size = update[dim] && update[dim].signal, m = typeof size === 'string' && SIZE.exec(size);
+                    if (!m) return;
+                    var step = m[2] + m[3] + '_step', name = m[2] + dim, used = false;
+                    var named = new RegExp('\\b' + name + '\\b');
+                    var scale = (cell.scales || []).filter(function(s) {
+                        return s.range && s.range.step && s.range.step.signal === step;
+                    })[0];
+                    if (!scale || (cell.signals || []).some(function(s) { return s.name === name; })) return;
+                    (function read(node) {
+                        Object.keys(node).forEach(function(k) {
+                            var v = node[k];
+                            if (typeof v === 'string') {
+                                if (v.indexOf(size) !== -1) v = node[k] = v.split(size).join(name);
+                                used = used || named.test(v);
+                            } else if (v && typeof v === 'object') read(v);
+                        });
+                    })([cell.signals, cell.scales, cell.axes, cell.legends, cell.title, cell.marks]);
+                    if (used) cell.signals = [{name: name,
+                        update: 'bandspace(domain(' + JSON.stringify(scale.name) + ').length' + m[1]}].concat(cell.signals || []);
+                });
+                walk(cell);
+            });
+        })(vg || {});
+        return vg;
+    } /* end standalone */,
+
     // --- Each facet cell zooms its own unlinked axes ---
     // Vega-Lite computes AoV's automatic pan/zoom (`grid`, or a composition
     // panel's `grid_p<k>`) inside each facet cell, from that cell's own
@@ -7024,6 +7241,7 @@ window.AoV = window.AoV || {
                 self._tickRulePatch(vg);
                 if (self._zeroLineOn(spec)) self._zeroLinePatch(vg);
             }
+            self._facetCellSize(vg);
             self._panZoomClip(vg);
             self._mapWheelPatch(vg);
             self._facetCellZoom(vg);
@@ -7044,7 +7262,10 @@ window.AoV = window.AoV || {
                 if (swapPlan) self._swapPlans[id] = swapPlan;
                 else delete self._swapPlans[id];
             }
-            if (!self._isVegaSpec(spec, opts)) self._gradientLabelsPatch(vg);
+            if (!self._isVegaSpec(spec, opts)) {
+                self._gradientLabelsPatch(vg);
+                self._rowHeadingsPatch(id, vg);
+            }
             self._legendColumnsPatch(id, vg);
             self._labelsUprightPatch(id, vg);
             self._labelsLevelPatch(id, vg);
