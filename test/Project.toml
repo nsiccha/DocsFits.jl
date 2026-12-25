@@ -31,7 +31,7 @@ rev = "pre-inference"
 url = "https://github.com/nsiccha/DynamicObjects.jl"
 
 [sources.NodeJS]
-rev = "0d6d10698fac72c61f7094bfbe4b65f67330d84c"
+rev = "3794bec58eae96ea86d2d47860def127db07549f"
 url = "https://github.com/nsiccha/NodeJS.jl.git"
 
 [sources.PrecompileTools]
@@ -44,6 +44,6 @@ DocsFits = "0.1.13"
 Documenter = "1.20"
 DocumenterVitepress = "0.3.15"
 DynamicObjects = "0.5.64"
-NodeJS = "2.0.2"
+NodeJS = "2.0.3"
 PrecompileTools = "1.4"
 julia = "1.10"
