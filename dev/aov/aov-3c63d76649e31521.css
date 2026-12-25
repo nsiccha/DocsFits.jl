@@ -205,6 +205,15 @@
         #vg-tooltip-element { font-size: 14px; }
         #vg-tooltip-element h2 { font-size: 16px; }
     }
+    /* Paper takes no clicks: a printout leaves out the buttons of a figure,
+       which are its two switches, the frame player's ▶ and slider (the frame's
+       label stays), a map's reset button, a data table's pager buttons (its
+       "Rows 1–1,000" stays) and the buttons of its caption row. */
+    @media print {
+        .aov-ribbon-view, .aov-intervals, .aov-frame-play, .aov-frame-slider, .aov-zoom-reset,
+        .aov-table-pager > button, .aov-download-menu,
+        figure.captioned .caption-actions > button { display: none !important; }
+    }
     .aov-grid-page { width: 100vw; padding: 0.5rem; font-size: 0.5em; }
     /* Dense compact grid (16 cols) and gallery static grid (4 cols).
        Both compose with upstream `.htmxo-grid`, supplying only the

@@ -422,6 +422,9 @@ window.AoV = window.AoV || {
         // fresh regime and recomputes from the container.
         var corr = (self._corrections || {})[id];
         var width = (corr && corr.regime === regime) ? corr.width : computed;
+        // The most a drawing that comes out short may widen to: the whole
+        // frame, or a panel's share of it (_fitCorrection).
+        var limit = nCols > 0 ? Math.floor(containerWidth / nCols) : containerWidth;
         // An aspect gives the plot its height from its width; an authored
         // height caps that, and narrows the plot instead (_withAspect).
         if (ratio) {
@@ -431,6 +434,7 @@ window.AoV = window.AoV || {
             var cap = first && typeof first.height === 'number' ? Math.floor(first.height * ratio) : Infinity;
             computed = Math.min(computed, cap);
             width = Math.min(width, cap);
+            limit = Math.min(limit, cap);
         }
         // Category labels broken onto two lines may need taller bands
         // (_fitBrokenLabels); an aspect keeps the plot's height.
@@ -465,7 +469,7 @@ window.AoV = window.AoV || {
         self._computedWidths = self._computedWidths || {};
         self._computedWidths[id] = {kind: kind, width: width, computed: computed, nCols: nCols,
             budget: containerWidth, regime: regime, wrapRegime: wrap ? wrapRegime : null, movable: movable,
-            floor: minCell};
+            floor: minCell, limit: limit};
         return spec;
     },
 
@@ -631,10 +635,14 @@ window.AoV = window.AoV || {
     // the cells as they shrink, so the first correction need not fit.
     // Every overflow correction reduces the cell width (or wrap count),
     // bounded below by the readable minimum (or one column). If shrinking
-    // stops reducing the drawing, try that minimum directly. After a
-    // correction, never grow within the same column count: chrome thresholds
-    // could oscillate. At the minimum, an automatic wrap can take fewer columns
-    // and fit their cells afresh; authored counts keep their scrolling frame.
+    // stops reducing the drawing, try that minimum directly. A drawing that
+    // comes out short of the budget, because its chrome needs less than the
+    // padding reserved for it (hidden axes, short tick labels), widens to it
+    // once; should that overshoot, it goes back towards the width that fitted
+    // (`fits`). After a correction, never grow within the same column count:
+    // chrome thresholds could oscillate. At the minimum, an automatic wrap
+    // can take fewer columns and fit their cells afresh; authored counts keep
+    // their scrolling frame.
     // Re-embeds reuse the measured budget rather than measuring
     // again: in a container that grows with its content the overshooting
     // paint has already widened it, so a fresh measurement opened a new
@@ -705,25 +713,26 @@ window.AoV = window.AoV || {
         var minCell = self._readableMin(id);
         var perCell = (info.kind === 'facet' || info.kind === 'encfacet' || info.kind === 'hconcat' ||
             info.kind === 'concat') && info.nCols > 0;
-        // A relayout can also need less room than the correction made: a mark
-        // at the domain's edge drawn past the frame for some rows, then not.
-        // The plot widens back by what it falls short of its column, never
-        // past the width computed for that column, so the correction follows
-        // the chrome both ways instead of keeping the narrowest it ever had.
+        // A drawing can also need less room than it was given: the padding
+        // _applyResponsiveWidth reserves for each panel and for the row is a
+        // guess, too much for hidden axes or short tick labels (snag
+        // on-algebraofvega-02179d03: a row of two maps left 56px of its frame
+        // empty), and a relayout can free room, as when a mark at the
+        // domain's edge was drawn past the frame for some rows, then not.
+        // The plot widens by what it falls short of its frame, never past its
+        // share of it (`limit`), so the width follows the chrome both ways.
         // An empty plot does not widen: the room its missing tick labels free
         // comes back with its first rows, so widening it would only replace
         // the view twice (keyed removal of the last group, then its return).
         if (over < -2) {
-            if (corrected) return;
-            var corr = self._corrections[id];
-            if (info.kind === 'wrap' || !corr || corr.regime !== info.regime || !(info.computed > info.width)) return;
+            if (corrected || info.kind === 'wrap' || !(info.limit > info.width)) return;
             if (!self._drawsMarks(self.views[id])) return;
             var grow = perCell ? Math.floor(-over / info.nCols) : Math.floor(-over);
-            var wider = Math.min(info.computed, info.width + grow);
+            var wider = Math.min(info.limit, info.width + grow);
             if (wider <= info.width) return;
             self._correctedRegime[id] = info.regime;
             self._corrections[id] = {regime: info.regime, width: wider,
-                wrapRegime: info.wrapRegime, cols: info.nCols};
+                wrapRegime: info.wrapRegime, cols: info.nCols, fits: info.width};
             reembed(info.budget);
             return;
         }
@@ -735,6 +744,15 @@ window.AoV = window.AoV || {
         // fitted-figure-2p-068e80f3); the next pass takes the rest.
         if (over <= 0) return;
         var previous = self._corrections[id];
+        // A drawing just widened to its frame can overshoot it: a wider plot
+        // may take longer tick labels. It goes back by the overshoot, at most
+        // to the width that fitted, and no other layout is tried for it.
+        if (corrected && previous && previous.fits < info.width) {
+            self._corrections[id] = Object.assign({}, previous, {width: Math.max(previous.fits,
+                info.width - Math.ceil(perCell ? over / info.nCols : over))});
+            reembed(info.budget);
+            return;
+        }
         // A shrink that gained nothing gave the plot its width back: what
         // overflows is not the plot, and the frame scrolls by it. Only a
         // relayout whose chrome overflows further corrects again.
@@ -3177,8 +3195,15 @@ window.AoV = window.AoV || {
     // Update the actual link, including for copy and open-in-new-tab. Match
     // the resolved local page, retaining the author's relative path, other
     // query fields and fragment. Disposal removes this plot's keys only.
+    // A link to a place in the open page (#x, or A.html#x on A.html) keeps the
+    // address the page has: with any other query, a click would load it again.
     _writeSharedLinks: function(share, values) {
         var self = this, pages = new Set();
+        function ownQuery(search) {
+            return new URLSearchParams(Array.from(new URLSearchParams(search)).filter(function(field) {
+                return !field[0].startsWith('aov.');
+            })).toString();
+        }
         share.links.forEach(function(path) {
             var page = new URL(path, document.baseURI);
             if (page.protocol === location.protocol && page.host === location.host &&
@@ -3187,14 +3212,18 @@ window.AoV = window.AoV || {
         if (!pages.size) return;
         document.querySelectorAll('a[href]:not([download])').forEach(function(a) {
             if (a.protocol !== location.protocol || a.host !== location.host || !pages.has(a.pathname)) return;
-            var url = new URL(a.href);
-            share.names.forEach(function(name) {
+            var url = new URL(a.href), href = a.getAttribute('href'), at = href.indexOf('#');
+            // url.hash is empty for "#", the link to the top of the page.
+            var fragment = at < 0 ? '' : href.slice(at);
+            if (fragment && a.pathname === location.pathname && ownQuery(url.search) === ownQuery(location.search)) {
+                if (url.search === location.search) return;
+                url.search = location.search;
+            } else share.names.forEach(function(name) {
                 var key = self._sharedKey(share, name);
                 if (values) url.searchParams.set(key, JSON.stringify(values[name]));
                 else url.searchParams.delete(key);
             });
-            var path = a.getAttribute('href').split(/[?#]/)[0];
-            a.setAttribute('href', path + url.search + url.hash);
+            a.setAttribute('href', href.split(/[?#]/)[0] + url.search + fragment);
         });
     },
     _shareBoundInputs: function(id, cur) {
@@ -9486,7 +9515,7 @@ window.AoV = window.AoV || {
             // is drawn as a layer of its own, the mark itself first.
             var base = prefix + (layered ? 'layer_' + i + '_' : '');
             var name = base + (this._readoutOverlaid(markDef, enc, config) ? 'layer_0_marks' : 'marks');
-            plan.units[name] = {mark: mark, x: xf, edges: edges, bin: bin, y: yf, y2: enc.y2 && this._fieldName(enc.y2.field), color: color,
+            plan.units[name] = {mark: mark, step: markDef.interpolate === 'step-after', x: xf, edges: edges, bin: bin, y: yf, y2: enc.y2 && this._fieldName(enc.y2.field), color: color,
                 title: this._readoutTitleText(y.axis && y.axis.title) || this._readoutTitleText(y.title) || tipTitle ||
                     (yCount ? 'Count of Records' : this._fieldName(y.field)),
                 tip: tipTitle, label: typeof u._aov_label === 'string' ? u._aov_label : this._readoutDatumName(color ? {} : enc),
@@ -10129,7 +10158,9 @@ window.AoV = window.AoV || {
                 // A line's value is its median; one point of a layer is a
                 // value, a cloud of them (single runs) is not read out.
                 if (u.y2) return;
-                if (this._READOUT_PATHS[u.mark]) s.median = +cs[0].datum[u.y];
+                // Where a `step-after` line jumps, its value is the one it
+                // goes on with: an ECDF rises from 0 at its first x.
+                if (this._READOUT_PATHS[u.mark]) s.median = +cs[u.step ? cs.length - 1 : 0].datum[u.y];
                 else if (cs.length === 1) s.single.push(+cs[0].datum[u.y]);
             }, this);
             if (s.median === null && s.single.length) s.median = s.single[0];
@@ -12537,6 +12568,7 @@ window.AoV = window.AoV || {
 
     // The counts AoV's own transforms write for the marks they compute: an
     // ECDF's (`ecdf_to_vl`) and a faceted histogram's (`histogram_to_vl`).
+    // `__ecdf_unique__` is only in specs stored by an earlier version.
     _MARK_COUNTS: ['__cumulative_count__', '__total_count__', '__ecdf_unique__', '__count__'],
 
     // The spec `remapEncoding` embeds: the stored original with `mapping`
@@ -12685,6 +12717,16 @@ window.AoV = window.AoV || {
                     return;
                 }
                 var oldField = enc.field;
+                // An ECDF's transforms name its column too: they leave out the
+                // rows without a value there and count the others in its order
+                // (`ecdf_to_vl`).
+                if (_markTransforms(l).some(function(t) { return JSON.stringify(t.window || '').indexOf('"__cumulative_count__"') !== -1; })) {
+                    var known = function(f) { return 'isValid(datum[' + JSON.stringify(self._fieldName(f)) + '])'; };
+                    l.transform.forEach(function(t) {
+                        if (t.filter === known(oldField)) t.filter = known(newField);
+                        [].concat(t.sort || []).forEach(function(s) { if (s.field === oldField) s.field = newField; });
+                    });
+                }
                 if (newType) {
                     enc.type = newType;
                     // A log/sqrt/pow scale makes no sense on a category axis, and
