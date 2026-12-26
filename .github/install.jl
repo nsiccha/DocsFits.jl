@@ -15,6 +15,10 @@ using Pkg, TOML
 
 commit(dir) = readchomp(`git -C $dir rev-parse HEAD`)
 
+# Both paths are canonical. Include the separator so a sibling whose name
+# starts with the clone directory's name remains a checkout under test.
+is_checkout(path, clones) = !startswith(path, joinpath(clones, ""))
+
 # The directory of every package that `project_file` and, in turn, its pinned
 # dependencies name in [sources]. Clones go to `clones`, one for each commit, so
 # two pins agree exactly when they lead to the same directory.
@@ -38,6 +42,9 @@ function pinned_packages(project_file, clones)
         for (name, source) in sort!(collect(get(project, "sources", Dict())); by=first)
             # A dependency also pins packages that only its own tests use.
             file == project_file || haskey(get(project, "deps", Dict()), name) || continue
+            # A checkout under test replaces every pin, even an unreachable one.
+            known = get(packages, name, nothing)
+            known !== nothing && is_checkout(known.dir, clones) && continue
             if haskey(source, "path")
                 dir = realpath(joinpath(dirname(file), source["path"]))
                 pin = "$owner takes it from $dir"
@@ -48,12 +55,10 @@ function pinned_packages(project_file, clones)
                 pin = "$owner pins $url at $rev"
                 commit(root) == rev || (pin *= " (commit $(commit(root)))")
             end
-            known = get(packages, name, nothing)
             if known === nothing
                 packages[name] = (; dir, pin)
                 push!(queue, (joinpath(dir, "Project.toml"), name))
-            elseif known.dir != dir && startswith(known.dir, clones)
-                # A checkout under test, outside `clones`, replaces every pin.
+            elseif known.dir != dir
                 push!(disagreements, "$name:\n  $(known.pin)\n  $pin")
             end
         end
@@ -72,7 +77,7 @@ function install(project_file=Base.active_project())
     # while resolving, then restore the checkouts under test, which tests may read.
     dirs = [package.dir for package in values(packages)]
     files = joinpath.(dirs, "Project.toml")
-    originals = [file => read(file) for file in files if !startswith(file, clones)]
+    originals = [file => read(file) for file in files if is_checkout(file, clones)]
     try
         for file in [project_file; files]
             project = TOML.parsefile(file)
