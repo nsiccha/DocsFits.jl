@@ -5,6 +5,15 @@ can rely on, bumps the patch version and adds its entry under a new heading at
 the top of this file, so a dependant can state that version as its `[compat]`
 floor.
 
+## 0.1.14
+
+- `lint_docs` accepts one-pass navigation entries and checks each listed page
+  once. A duplicate listing still triggers a navigation error and all applicable
+  group checks. Inline code can show links without triggering missing-page errors.
+- With `sources`, the lint uses Julia's parser to find docstrings without loading
+  the code. It checks one-line and field documentation, skips ordinary string
+  values and reports source parse errors alongside page problems.
+
 ## 0.1.13
 
 - `DocsFits.figures_plugin()` in the `plugins` of `makedocs` draws a

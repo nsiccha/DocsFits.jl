@@ -34,16 +34,19 @@ function site(check, changes...)
     end
 end
 lint(docs, pages=PAGES; kwargs...) = redirect_stdout(() -> lint_docs(docs, pages; figure="show_figure(", kwargs...), devnull)
+function lint_error(docs, pages=PAGES; kwargs...)
+    try
+        lint(docs, pages; kwargs...)
+        return ""
+    catch e
+        e isa ErrorException && startswith(e.msg, "the documentation has ") || rethrow()
+        return e.msg
+    end
+end
 # The problems reported for a site with `changes`, one per line.
 function problems(changes...; pages=PAGES, kwargs...)
     site(changes...) do docs
-        try
-            lint(docs, pages; kwargs...)
-            String[]
-        catch e
-            e isa ErrorException || rethrow()
-            strip.(split(e.msg, '\n')[2:end])
-        end
+        strip.(split(lint_error(docs, pages; kwargs...), '\n')[2:end])
     end
 end
 
@@ -57,6 +60,16 @@ end
         @test problems("src/api.md" => nothing) == ["api.md: is in the navigation, but not in docs/src"]
         twice = [PAGES[1:3]; "Reference" => ["API" => "api.md", "Again" => "api.md"]]
         @test problems(; pages=twice) == ["api.md: is in the navigation more than once"]
+        @test problems("src/api.md" => "A robust method."; pages=twice) ==
+            ["api.md: is in the navigation more than once", "api.md:1: \"robust\" is a banned word"]
+        # A duplicate in a different group still has to meet that group's rules.
+        both = copy(PAGES)
+        both[3] = "Examples" => [last(PAGES[3]); "Doses" => "guides/doses.md"]
+        issues = problems(; pages=both)
+        @test first(issues) == "guides/doses.md: is in the navigation more than once"
+        @test "guides/doses.md: an example must contain `show_figure(`" in issues
+        once = Iterators.Stateful([group => Iterators.Stateful(entries) for (group, entries) in PAGES])
+        @test problems(; pages=once, documented=["Pkg.dose"]) == []
     end
 
     @testset "code blocks" begin
@@ -82,6 +95,8 @@ end
         @test problems("src/api.md" => "Some **bold** text and `a**b`\n"; bold=false) == ["api.md:1: bold text"]
         @test problems("src/api.md" => "[a](guides/none.md#x) [b](https://example.com/c.md)\n") ==
             ["api.md:1: links to the missing page guides/none.md"]
+        @test problems("src/api.md" => "`[a](missing.md)` and ``robust `code` here`` [b](real.md)") ==
+            ["api.md:1: links to the missing page real.md"]
     end
 
     @testset "lengths count prose and leave out code" begin
@@ -116,13 +131,37 @@ end
         @test problems(; documented=["Pkg.dose", "Pkg.rate"]) == ["reference: `Pkg.rate` is in no `@docs` block"]
         site("code/a.jl" => "\"\"\"\n    f()\n\n```text\nx\n```\n\"\"\"\nf() = 1\n", "code/b.jl" => "\"\"\"\n```julia\ng()\n```\n\"\"\"\ng() = 1\n") do docs
             @test lint(docs) === nothing
-            message = try lint(docs; sources=[joinpath(docs, "code")]) catch e; e.msg end
+            message = lint_error(docs; sources=[joinpath(docs, "code")])
             @test occursin("1 problem(s)", message) && occursin("b.jl: a docstring has a `julia` block", message)
         end
         # Only docstrings are prose: not a comment, code in a docstring, or a call of `unlock`.
         site("code/a.jl" => "# simply\n\"\"\"\nA robust `unlock`.\n\n```text\nsimply\n```\n\"\"\"\nf() = unlock(l)\n") do docs
-            message = try lint(docs; sources=[joinpath(docs, "code")]) catch e; e.msg end
+            message = lint_error(docs; sources=[joinpath(docs, "code")])
             @test occursin("1 problem(s)", message) && occursin("a.jl: \"robust\" is a banned word", message)
+        end
+        # Parse the source without loading it. Only actual documentation is prose.
+        source = """
+        module Demo
+        error("must not run")
+        const fixture = \"\"\"A powerful example.\"\"\"
+        "A robust method."
+        f() = 1
+        @doc raw\"\"\"A seamless result.\"\"\" g() = 2
+        "A type holding \$(value)."
+        struct Item
+            "A crucial field."
+            value::Int
+        end
+        end
+        """
+        site("code/a.jl" => source) do docs
+            message = lint_error(docs; sources=[joinpath(docs, "code")])
+            @test occursin("3 problem(s)", message)
+            @test all(word -> occursin("\"$word\" is a banned word", message), ("robust", "seamless", "crucial"))
+        end
+        site("code/broken.jl" => "function unfinished(", "src/api.md" => "A robust method.") do docs
+            message = lint_error(docs; sources=[joinpath(docs, "code")])
+            @test occursin("broken.jl", message) && occursin("api.md:1", message)
         end
         site("README.md" => "```julia\ndose = 100\n```\n", "OTHER.md" => "```julia\ndose = 200\n```\n") do docs
             @test lint(docs; readme=joinpath(docs, "README.md")) === nothing
