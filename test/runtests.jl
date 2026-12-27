@@ -318,5 +318,5 @@ end
     include("figures_plugin.jl")
     include("changelog.jl")
     include("install.jl")
-include("lint.jl")
+    include("lint.jl")
 end

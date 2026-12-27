@@ -60,5 +60,15 @@ end
     # The checkout under test replaces a dependency's pin of the same package.
     found = packages(Dict("Middle" => source(middle, pin), "Leaf" => Dict("path" => leaf)))
     @test found["Leaf"].dir == leaf
+
+    # A sibling of the clone directory is still a checkout. A replaced pin
+    # must not require network access or even a reachable repository.
+    clones = mkdir(joinpath(work, "Le"))
+    @test is_checkout(joinpath(leaf, "Project.toml"), clones)
+    @test !is_checkout(joinpath(clones, "Leaf", "Project.toml"), clones)
+    unavailable = commit_package(middle; deps=["Leaf"], sources=Dict("Leaf" => unused))
+    project = write_project(joinpath(work, "env"); sources=Dict(
+        "Middle" => source(middle, unavailable), "Leaf" => Dict("path" => leaf)))
+    @test pinned_packages(project, clones)["Leaf"].dir == leaf
 end
 end
