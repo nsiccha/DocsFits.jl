@@ -123,7 +123,7 @@ window.AoV = window.AoV || {
     // `_aov.autoColumns`. In the browser the row takes as many panels as fit the
     // plot's width instead (_wrapColumns), re-wrapping when that width changes.
     // An authored count (`config(columns=N)`, `wrapped(cols=N)`) carries no
-    // marker and is never changed. A wrap given per-panel Y scales is a
+    // marker and is kept while it fits. A wrap given per-panel Y scales is a
     // `concat` of its panels (`_per_wrap_y_concat!`), wrapped the same way.
     _autoColumns: function(spec) {
         return !!(spec && spec._aov && spec._aov.autoColumns && (this._wrapField(spec) || this._isPanelWrap(spec)));
@@ -170,18 +170,31 @@ window.AoV = window.AoV || {
     // A reflowed panel row (_reflowed) never takes more columns than its
     // author gave it (`_aov.maxColumns`).
     _wrapColumns: function(spec, budget, fit) {
+        var layout = this._wrapLayout(spec, fit);
+        return layout ? this._wrapCapacity(layout, budget) : spec.columns;
+    },
+    // A sleeping frame needs only these numbers. Count its panels once,
+    // not on every width change, and keep no extra reference to the rows.
+    _wrapLayout: function(spec, fit, count) {
         var wrap = this._isPanelWrap(spec);
-        var n = wrap ? spec.concat.length : this._distinctCount(spec.data && spec.data.values, this._wrapField(spec));
-        if (!n) return spec.columns;
+        var n = count || (wrap ? spec.concat.length : this._distinctCount(spec.data && spec.data.values, this._wrapField(spec)));
+        if (!n) return null;
         var panel = wrap ? spec.concat[0] : (spec.spec || spec);
         var cell = (!fit && typeof panel.width === 'number') ? panel.width : this._PLOT_WIDTH_DEFAULT;
         var cfg = (spec.config && (wrap ? spec.config.concat : spec.config.facet)) || {};
-        var sp = wrap && spec.spacing && typeof spec.spacing === 'object' ? spec.spacing.column : spec.spacing;
-        var gap = typeof sp === 'number' ? sp : (typeof cfg.spacing === 'number' ? cfg.spacing : 20);
-        var k = wrap ? Math.floor((budget + gap) / (cell + 40 + gap + 6)) :
-            Math.floor((budget - 40 + gap) / (cell + gap + 6));
+        function gap(axis) {
+            var sp = wrap && spec.spacing && typeof spec.spacing === 'object' ? spec.spacing[axis] : spec.spacing;
+            return typeof sp === 'number' ? sp : (typeof cfg.spacing === 'number' ? cfg.spacing : 20);
+        }
         var most = spec._aov && spec._aov.maxColumns;
-        return Math.max(1, Math.min(n, most || n, k));
+        return {count: n, max: Math.min(n, most || n), cell: cell, concat: wrap,
+            gap: gap('column'), rowGap: gap('row')};
+    },
+    _wrapCapacity: function(layout, budget, cell) {
+        var gap = layout.gap;
+        var k = Math.floor((budget + gap - (layout.concat ? 0 : 40)) /
+            ((cell === undefined ? layout.cell : cell) + gap + 6 + (layout.concat ? 40 : 0)));
+        return Math.max(1, Math.min(layout.max, k));
     },
 
     // A row of facet panels that keeps the columns its author gave it while
@@ -196,11 +209,13 @@ window.AoV = window.AoV || {
     // scrambling them, and neither can a per-column-Y `hconcat` (its rows
     // align across the children). Without inline rows the panels cannot be
     // counted, and the row stays as written.
-    _reflowRow: function(spec) {
+    // Reservation also needs a wrap authored as one column: it cannot
+    // reflow, but every panel still repeats its labels.
+    _reflowRow: function(spec, includeSingle) {
         if (!spec || typeof spec !== 'object' || this._autoColumns(spec)) return null;
-        var f = spec.facet, enc = spec.encoding, col = null;
+        var f = spec.facet, enc = spec.encoding, col = null, min = includeSingle ? 1 : 2;
         if (this._isPanelWrap(spec)) {
-            return spec.columns > 1 && spec.concat.length > 1 ? {n: spec.columns} : null;
+            return spec.columns >= min && spec.concat.length > 1 ? {n: spec.columns, count: spec.concat.length} : null;
         } else if (f && spec.spec) {
             if (f.column && !f.row && !f.field) col = f.column;
             else if (!f.field) return null;
@@ -212,8 +227,8 @@ window.AoV = window.AoV || {
         }
         var n = this._distinctCount(spec.data && spec.data.values, col ? col.field : this._wrapField(spec));
         if (n < 2) return null;
-        if (col) return {n: n, column: col};
-        return typeof spec.columns === 'number' && spec.columns > 1 ? {n: spec.columns} : null;
+        if (col) return {n: n, count: n, column: col};
+        return typeof spec.columns === 'number' && spec.columns >= min ? {n: spec.columns, count: n} : null;
     },
 
     // A reflowing panel row (_reflowRow) as the wrap facet `layout=` +
@@ -244,7 +259,9 @@ window.AoV = window.AoV || {
     // in layout px (`vega_head(zoom=N)`), capped by `max_width`. `null` while
     // the container offers no width (a hidden tab panel; see _measurableAgain).
     _sizingBudget: function(el, spec) {
-        var offered = this._offeredWidth(el);
+        return this._widthBudget(this._offeredWidth(el), spec);
+    },
+    _widthBudget: function(offered, spec) {
         if (!offered || offered < 50) return null;
         var zoom = (window.AoV && window.AoV.zoom) ? window.AoV.zoom : 1;
         var maxWidth = (spec._aov && spec._aov.maxWidth) || (window.AoV && window.AoV.maxWidth) || Infinity;
@@ -2384,6 +2401,96 @@ window.AoV = window.AoV || {
         var area = el && el.parentElement;
         return area && area.getAttribute('data-aov-viewport') === id ? area : null;
     },
+    // plot_size reserves the authored grid before the browser knows the
+    // frame width. Only a wrap or a reflowable row can change its row count.
+    // Keep that initial estimate as the baseline, including for a resize
+    // back to the original grid. No Vega view or fit pass is needed here.
+    _viewportPlan: function(spec, initial) {
+        var row = this._reflowRow(spec, true);
+        if (!row && !this._autoColumns(spec)) return null;
+        var fit = this._fitSized(spec);
+        var wrap = row ? this._reflowed(spec, row) : spec;
+        var layout = this._wrapLayout(wrap, fit, row && row.count);
+        if (!layout || layout.count < 2) return null;
+        var columns = row ? layout.max : spec.columns || layout.count;
+        var rows = Math.ceil(layout.count / columns);
+        var base = parseFloat(initial);
+        if (!(base > 0) || !isFinite(rows)) return null;
+        // Estimate the distance between row tops. A concat uses each
+        // child's title as its panel label. A facet repeats its header
+        // and (usually) an independent x axis. Count both at default size.
+        var panel = layout.concat ? spec.concat[0] : spec.spec || spec;
+        var gap = layout.rowGap, titleHeight = spec.title ? 30 : 0;
+        var step = (base - titleHeight + gap) / rows, repeat = 0, labels = null;
+        // With stepped heights plot_size already includes each concat
+        // child's own axes and title. Keep that pitch in this case.
+        if (!layout.concat || typeof panel.height === 'number') {
+            if (layout.concat) {
+                if (panel.title) repeat += 22;
+            } else {
+                var header = (wrap.facet || wrap.encoding.facet).header;
+                if (header !== null && (!header || header.labels !== false)) repeat += 22;
+            }
+            var x;
+            this._eachEncoding(panel, 'x', function(enc) { if (!x && enc.field) x = enc; });
+            var axis = wrap.resolve && wrap.resolve.axis;
+            if (x && x.axis !== null && (!axis || axis.x !== 'shared')) {
+                repeat += 21;
+                var title = x.axis && x.axis.title !== undefined ? x.axis.title : x.title;
+                if (title !== null && title !== '') repeat += 16;
+                // _fitLabelAngles leaves category labels upright when they
+                // cannot fit level. Estimate only explicit string domains,
+                // without measuring text or scanning the data again.
+                var domain = x.scale && x.scale.domain;
+                if ((x.type === 'nominal' || x.type === 'ordinal') && Array.isArray(domain) &&
+                        (!x.axis || x.axis.labels !== false) && !this._xLabelAngleAuthored(spec)) {
+                    var chars = domain.reduce(function(n, d) {
+                        return typeof d === 'string' ? Math.max(n, d.length) : n;
+                    }, 0);
+                    // About half a 12px em per character and a 4px gap.
+                    var width = Math.min(180, chars * 6);
+                    if (width > 12) labels = {across: (width + 4) * domain.length, extra: width - 12};
+                }
+            }
+            // A facet's plot_size counts a single header and axis (60px)
+            // across the grid. Recover the panel height for stepped scales.
+            step = typeof panel.height === 'number' ? panel.height + gap : step - 60 / rows;
+        }
+        // The first row includes the chart title and one set of labels.
+        // Even when the original grid fits, later rows repeat the labels.
+        var first = layout.concat ? titleHeight + step - gap + repeat : base - (rows - 1) * step;
+        // A horizontal colour key takes another line above or below the
+        // whole grid. Its eventual line breaks require the actual drawing.
+        var legend = spec.config && spec.config.legend, key = 0;
+        if (legend && (legend.orient === 'top' || legend.orient === 'bottom')) {
+            this._eachEncoding(spec, 'color', function(c) {
+                if (c.field && c.legend !== null && c.scale !== null) key = 30;
+            });
+        }
+        return {layout: layout, authored: !!row, fit: fit, first: first + key, step: step + repeat, labels: labels};
+    },
+    _reserveViewport: function(id, slot) {
+        var plan = slot.plan;
+        if (!plan || slot.near) return;
+        // The empty plot already offers its parent's full width. Collapsing
+        // it as for a live drawing would force another layout per figure.
+        var budget = this._widthBudget(slot.area.clientWidth, this._cur[id].spec);
+        if (budget === null || budget === plan.budget) return;
+        plan.budget = budget;
+        var layout = plan.layout, cols = this._wrapCapacity(layout, budget);
+        // An authored count can shrink its cells to the readable floor
+        // before the drawing switches to automatic wrapping.
+        if (plan.authored && plan.fit && this._wrapCapacity(layout, budget, this._readableMin(id)) === layout.max)
+            cols = layout.max;
+        var rows = Math.ceil(layout.count / cols);
+        var height = plan.first + (rows - 1) * plan.step;
+        if (plan.labels) {
+            var cell = plan.fit ? Math.max(this._readableMin(id), Math.floor((budget - 30) / cols) - 30) : layout.cell;
+            if (plan.labels.across > cell) height += rows * plan.labels.extra;
+        }
+        slot.height = Math.max(1, Math.ceil(height * (this.zoom || 1))) + 'px';
+        slot.area.style.minHeight = slot.height;
+    },
     _watchViewport: function(id, el) {
         var self = this, area = self._viewportArea(id, el);
         if (!area) return null;
@@ -2394,7 +2501,24 @@ window.AoV = window.AoV || {
         var slot = self._viewports[id];
         if (slot && slot.area === area) {
             slot.state = null; // a new spec, e.g. a picker remap
-            return slot;
+            if (!slot.initial || slot.near) return slot;
+            if (self._viewportResize) self._viewportResize.unobserve(el);
+            area.style.minHeight = slot.height = slot.initial;
+        } else {
+            slot = self._viewports[id] = {area: area, near: false, initial: area.style.minHeight, height: area.style.minHeight};
+        }
+        slot.plan = self._viewportPlan(self._cur[id].spec, slot.initial);
+        self._reserveViewport(id, slot);
+        if (slot.plan && window.ResizeObserver) {
+            // Watch the empty child, not the frame whose min-height we set.
+            if (!self._viewportResize) self._viewportResize = new ResizeObserver(function(entries) {
+                entries.forEach(function(entry) {
+                    var el = entry.target, slot = self._viewports[el.id];
+                    if (slot && el.isConnected && self._els[el.id] === el && slot.area === el.parentElement)
+                        self._reserveViewport(el.id, slot);
+                });
+            });
+            self._viewportResize.observe(el);
         }
         if (!self._viewportObserver) {
             self._viewportObserver = new IntersectionObserver(function(entries) {
@@ -2410,7 +2534,7 @@ window.AoV = window.AoV || {
             }, {rootMargin: '400px 0px'});
         }
         self._viewportObserver.observe(area);
-        return self._viewports[id] = {area: area, near: false, height: area.style.minHeight};
+        return slot;
     },
     // Keep only the signals driving zoom domains and the selection stores.
     // A full getState() includes rows, old layout and pointer event objects
@@ -3929,7 +4053,12 @@ window.AoV = window.AoV || {
         var self = this, el = this._els[id], area = el && el.closest('.aov-plot-area');
         if (!area || this._inFlight[id]) return;
         var slot = this._viewports[id];
-        if (slot && slot.near && area.offsetHeight) slot.height = area.offsetHeight + 'px';
+        if (slot && slot.near && area.offsetHeight) {
+            if (slot.plan && self._viewportResize) self._viewportResize.unobserve(el);
+            slot.plan = null;
+            slot.initial = null;
+            slot.height = area.offsetHeight + 'px';
+        }
         this._syncFrameStop(area, function() { return self._scrollFrameName(id, area); });
         this._syncReadoutInput(id);
     },
@@ -4651,7 +4780,7 @@ window.AoV = window.AoV || {
         }
     },
 
-    // --- The tooltip over an open dialog ---
+    // --- The shared tooltip ---
     // All plots share one tooltip element, which vega-tooltip appends to the
     // page's body. A dialog opened with `showModal()`, a popover and a
     // full-screen element are drawn in the browser's top layer, above the
@@ -4659,17 +4788,31 @@ window.AoV = window.AoV || {
     // lay behind it. While any is open, the shown tooltip is a popover of its
     // own: the top layer draws what entered it last on top.
     _watchTip: function() {
-        if (typeof MutationObserver === 'undefined' || !document.body || !document.body.showPopover) return;
+        if (typeof MutationObserver === 'undefined' || !document.body) return;
         var self = this, tip = null;
-        // vega-tooltip shows and hides the tooltip by its class.
-        var shown = new MutationObserver(function() { self._raiseTip(tip); });
+        var update = function() {
+            if (!tip._aovOver && tip.hasAttribute('popover')) return;
+            if (tip.showPopover) self._raiseTip(tip);
+            if (!tip.isConnected || !tip.classList.contains('visible')) return;
+            // When none of the four corners fits beside the pointer,
+            // vega-tooltip falls back to the upper left, even offscreen.
+            // Keep its placement on each axis where it already fits.
+            var b = tip.getBoundingClientRect(), v = self._visibleArea();
+            var left = Math.max(v.left, Math.min(v.right - b.width, b.left));
+            var top = Math.max(v.top, Math.min(v.bottom - b.height, b.top));
+            if (left !== b.left) tip.style.left = left + 'px';
+            if (top !== b.top) tip.style.top = top + 'px';
+        };
+        // Vega replaces the contents on each move and toggles visibility by
+        // class. Watching those lets us adjust the style without a feedback loop.
+        var shown = new MutationObserver(update);
         var find = function() {
             var now = document.getElementById('vg-tooltip-element');
             if (!now || now === tip) return;
             shown.disconnect();
             tip = now;
-            shown.observe(tip, {attributes: true, attributeFilter: ['class']});
-            self._raiseTip(tip);
+            shown.observe(tip, {childList: true, attributeFilter: ['class']});
+            update();
         };
         new MutationObserver(find).observe(document.body, {childList: true});
         find();
@@ -4685,7 +4828,6 @@ window.AoV = window.AoV || {
     // the page made a popover is the page's.
     _raiseTip: function(tip) {
         var was = tip._aovOver;
-        if (!was && tip.hasAttribute('popover')) return;
         var over = !tip.isConnected || !tip.classList.contains('visible') ? [] :
             Array.from(document.querySelectorAll(':modal, :popover-open, :fullscreen')).filter(function(e) { return e !== tip; });
         if (was && over.length && over.every(function(e) { return was.indexOf(e) !== -1; })) return;
@@ -4953,7 +5095,10 @@ window.AoV = window.AoV || {
     dispose: function(id) {
         var self = this, el = self._els[id], waiting = self._adopting[id], queued = self._pending[id];
         if (self._cur[id] && self._cur[id].unshare) self._cur[id].unshare();
-        if (self._viewports[id]) self._viewportObserver.unobserve(self._viewports[id].area);
+        if (self._viewports[id]) {
+            self._viewportObserver.unobserve(self._viewports[id].area);
+            if (self._viewportResize && el) self._viewportResize.unobserve(el);
+        }
         self._stopDrawing(id);
         self._perPlotState.forEach(function(k) { if (self[k]) delete self[k][id]; });
         self._releaseDrawing(id, el);
@@ -9678,7 +9823,8 @@ window.AoV = window.AoV || {
             var bin = edges ? null : this._readoutBin(u, inner, spec, x, enc.x2);
             var xf = edges ? edges.field : bin ? bin.source :
                 dodge && x.field === dodge.as ? dodge.field : this._fieldName(x.field);
-            var xt = this._readoutTitleText(x.axis && x.axis.title) || this._readoutTitleText(x.title);
+            var xt = this._readoutTitleText(x.axis && x.axis.title) || this._readoutTitleText(x.title) ||
+                this._readoutTitleText(dodge && x.field === dodge.as && dodge.title);
             if (this._isPassiveStyle(markDef.style)) {
                 if (xt && !passiveTitles[xf]) passiveTitles[xf] = xt;
                 return;
@@ -12923,14 +13069,23 @@ window.AoV = window.AoV || {
             if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)) return 'temporal';
             return 'nominal';
         }
-        // The picker's detail channel: fields Vega-Lite groups by without
-        // giving them a visual property. `_dimensions` is its full contents.
+        // The picker replaces the grouping fields. A ribbon's interval marks
+        // also carry the observed x for their accessible description.
+        var dx = spec._aov && spec._aov.dodgeX;
+        function _dodgedX(x) { return dx && x && x.field === dx.as && x.title === null; }
         function _remapDetail(layers) {
             if (!mapping._dimensions) return;
             var detail = mapping._dimensions.map(function(f) { return {field: f, type: 'nominal'}; });
             layers.forEach(function(l) {
                 if (!l || !l.encoding) return;
-                if (detail.length) l.encoding.detail = self._cloneSpec(detail.length === 1 ? detail[0] : detail, false);
+                var fields = detail;
+                if (_dodgedX(l.encoding.x) && (!mapping.x || l._no_axis_remap)) {
+                    var source = [].concat(l.encoding.detail || []).find(function(d) {
+                        return d && self._fieldName(d.field) === dx.field;
+                    });
+                    if (source && !mapping._dimensions.includes(source.field)) fields = detail.concat(source);
+                }
+                if (fields.length) l.encoding.detail = self._cloneSpec(fields.length === 1 ? fields[0] : fields, false);
                 else delete l.encoding.detail;
             });
         }
@@ -13041,6 +13196,7 @@ window.AoV = window.AoV || {
                     return;
                 }
                 var oldField = enc.field;
+                if (axis === 'x' && _dodgedX(enc) && enc.axis) delete enc.axis.title;
                 // An ECDF's transforms name its column too: they leave out the
                 // rows without a value there and count the others in its order
                 // (`ecdf_to_vl`).
@@ -13286,7 +13442,6 @@ window.AoV = window.AoV || {
                 // or undone without a colour. A ribbon without a colour
                 // mapping has an undodged recipe (`by` null), which a new
                 // colour dodges.
-                var dx = spec._aov && spec._aov.dodgeX;
                 if (dx && self._fieldName(dodged) === (dx.by || null) && dodged !== (cf || null)) {
                     var dxRows = (spec.data && spec.data.values) || [];
                     var dxDomain = null;
@@ -13353,7 +13508,9 @@ window.AoV = window.AoV || {
             }
             if (!scale) return;
             ['x', 'y'].forEach(function(ax) {
-                if (scale[ax] === 'independent') delete scale[ax];
+                if (scale[ax] !== 'independent') return;
+                delete scale[ax];
+                if (scale[ax + 'Offset'] === 'independent') delete scale[ax + 'Offset'];
             });
             if (!Object.keys(scale).length) delete spec.resolve.scale;
             if (!Object.keys(spec.resolve).length) delete spec.resolve;
@@ -13459,7 +13616,8 @@ window.AoV = window.AoV || {
             var titles = [];
             self._eachEncoding(spec.spec, axis, function(e) {
                 if (e.field === undefined) return;
-                titles.push(e.axis && e.axis.title === null ? (e.title === undefined ? self._fieldName(e.field) : e.title) : null);
+                var title = _dodgedX(e) ? dx.title : e.title;
+                titles.push(e.axis && e.axis.title === null ? (title === undefined ? self._fieldName(e.field) : title) : null);
             });
             return titles.length > 0 && titles.every(function(t) { return t === def.title; });
         }
@@ -13468,7 +13626,11 @@ window.AoV = window.AoV || {
                 var axis = s[0], def = s[1];
                 if (_spanDef(axis) === def && _spansTitle(axis, def)) return;
                 def.title = null;
-                self._eachEncoding(spec, axis, function(e) { if (e.axis && e.axis.title === null) delete e.axis.title; });
+                self._eachEncoding(spec, axis, function(e) {
+                    if (!e.axis || e.axis.title !== null) return;
+                    if (_dodgedX(e)) e.axis.title = dx.title;
+                    else delete e.axis.title;
+                });
             });
         }
 
